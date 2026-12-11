@@ -8,6 +8,7 @@
 #include <iostream>
 
 #include "mutex.h"
+#include "log_summary.h"
 #include "utils.h"
 
 #ifdef DEBUG
@@ -594,12 +595,17 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
         // Aggregated numbers are emitted as [ALLOC-SUM] by the master.
         VLOG(2) << "OffsetAllocator allocation failed: size=" << size
                 << ", fake_size=" << fake_size << ", " << metrics;
+        LogSummaryStats::Instance().RecordAllocFail(
+            static_cast<int64_t>(size),
+            static_cast<int64_t>(metrics.total_free_space_),
+            static_cast<int64_t>(metrics.largest_free_region_));
         return std::nullopt;
     }
 
     // Update lightweight metrics
     m_allocated_size += size;
     m_allocated_num++;
+    LogSummaryStats::Instance().RecordAllocOk(static_cast<int64_t>(size));
 
     // Use shared_from_this to get a shared_ptr to this OffsetAllocator
     return OffsetAllocationHandle(

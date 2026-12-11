@@ -1,0 +1,152 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <limits>
+
+namespace mooncake {
+
+/**
+ * @brief Windowed counters backing the periodic INFO summary log lines.
+ *
+ * Rationale: under pressure the per-key VLOG(1) detail reached ~1e5 lines/s
+ * while the log collector keeps ~1e3 lines/s, so the rare lines that explain an
+ * incident were dropped. Instead of per-event lines, hot paths bump one relaxed
+ * atomic here; a single ticker thread reads-and-resets the window every cadence
+ * and emits one fixed-format line ([ALLOC-SUM] / [EVICT-SUM] / ...). That keeps
+ * the signal with ~5 orders of magnitude fewer lines, and still yields a
+ * complete time series in the log file for off-line analysis.
+ *
+ * All operations are relaxed atomics: these are diagnostics, not accounting, so
+ * a lost update under a race costs a digit in a log line and nothing else.
+ */
+struct LogSummaryStats {
+    // ---- allocation window (fed by OffsetAllocator::allocate) ----
+    std::atomic<int64_t> alloc_ok{0};
+    std::atomic<int64_t> alloc_fail{0};
+    std::atomic<int64_t> alloc_ok_bytes{0};
+    std::atomic<int64_t> alloc_fail_bytes{0};
+    // Extremes observed inside the window. Sentinel MAX means "no sample".
+    std::atomic<int64_t> free_min{std::numeric_limits<int64_t>::max()};
+    std::atomic<int64_t> largest_min{std::numeric_limits<int64_t>::max()};
+    std::atomic<int64_t> largest_max{0};
+
+    // ---- eviction window (fed by BatchEvict) ----
+    std::atomic<int64_t> evict_cycles{0};
+    std::atomic<int64_t> evict_evicted{0};
+    std::atomic<int64_t> evict_freed_bytes{0};
+    std::atomic<int64_t> offload_queued{0};
+    std::atomic<int64_t> offload_push_skip{0};
+    std::atomic<int64_t> offload_force_drop{0};
+
+    static LogSummaryStats& Instance() {
+        static LogSummaryStats instance;
+        return instance;
+    }
+
+    static void AtomicMin(std::atomic<int64_t>& slot, int64_t value) {
+        int64_t current = slot.load(std::memory_order_relaxed);
+        while (value < current &&
+               !slot.compare_exchange_weak(current, value,
+                                           std::memory_order_relaxed,
+                                           std::memory_order_relaxed)) {
+        }
+    }
+
+    static void AtomicMax(std::atomic<int64_t>& slot, int64_t value) {
+        int64_t current = slot.load(std::memory_order_relaxed);
+        while (value > current &&
+               !slot.compare_exchange_weak(current, value,
+                                           std::memory_order_relaxed,
+                                           std::memory_order_relaxed)) {
+        }
+    }
+
+    void RecordAllocOk(int64_t bytes) {
+        alloc_ok.fetch_add(1, std::memory_order_relaxed);
+        alloc_ok_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    /**
+     * @param free_space   allocator total_free_space after the failed attempt
+     * @param largest_free allocator largest_free_region (fragmentation signal)
+     */
+    void RecordAllocFail(int64_t bytes, int64_t free_space,
+                         int64_t largest_free) {
+        alloc_fail.fetch_add(1, std::memory_order_relaxed);
+        alloc_fail_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        AtomicMin(free_min, free_space);
+        AtomicMin(largest_min, largest_free);
+        AtomicMax(largest_max, largest_free);
+    }
+
+    void RecordEviction(int64_t evicted, int64_t freed_bytes,
+                        int64_t queued, int64_t push_skipped,
+                        int64_t force_dropped) {
+        evict_cycles.fetch_add(1, std::memory_order_relaxed);
+        evict_evicted.fetch_add(evicted, std::memory_order_relaxed);
+        evict_freed_bytes.fetch_add(freed_bytes, std::memory_order_relaxed);
+        offload_queued.fetch_add(queued, std::memory_order_relaxed);
+        offload_push_skip.fetch_add(push_skipped, std::memory_order_relaxed);
+        offload_force_drop.fetch_add(force_dropped, std::memory_order_relaxed);
+    }
+
+    struct AllocWindow {
+        int64_t ok = 0;
+        int64_t fail = 0;
+        int64_t ok_bytes = 0;
+        int64_t fail_bytes = 0;
+        bool has_free_sample = false;
+        int64_t free_min = 0;
+        int64_t largest_min = 0;
+        int64_t largest_max = 0;
+    };
+
+    AllocWindow TakeAllocWindow() {
+        AllocWindow window;
+        window.ok = alloc_ok.exchange(0, std::memory_order_relaxed);
+        window.fail = alloc_fail.exchange(0, std::memory_order_relaxed);
+        window.ok_bytes = alloc_ok_bytes.exchange(0, std::memory_order_relaxed);
+        window.fail_bytes =
+            alloc_fail_bytes.exchange(0, std::memory_order_relaxed);
+        const int64_t free_min_sample =
+            free_min.exchange(std::numeric_limits<int64_t>::max(),
+                              std::memory_order_relaxed);
+        const int64_t largest_min_sample =
+            largest_min.exchange(std::numeric_limits<int64_t>::max(),
+                                 std::memory_order_relaxed);
+        window.largest_max = largest_max.exchange(0, std::memory_order_relaxed);
+        if (free_min_sample != std::numeric_limits<int64_t>::max()) {
+            window.has_free_sample = true;
+            window.free_min = free_min_sample;
+            window.largest_min = largest_min_sample;
+        }
+        return window;
+    }
+
+    struct EvictWindow {
+        int64_t cycles = 0;
+        int64_t evicted = 0;
+        int64_t freed_bytes = 0;
+        int64_t queued = 0;
+        int64_t push_skip = 0;
+        int64_t force_drop = 0;
+    };
+
+    EvictWindow TakeEvictWindow() {
+        EvictWindow window;
+        window.cycles = evict_cycles.exchange(0, std::memory_order_relaxed);
+        window.evicted = evict_evicted.exchange(0, std::memory_order_relaxed);
+        window.freed_bytes =
+            evict_freed_bytes.exchange(0, std::memory_order_relaxed);
+        window.queued = offload_queued.exchange(0, std::memory_order_relaxed);
+        window.push_skip =
+            offload_push_skip.exchange(0, std::memory_order_relaxed);
+        window.force_drop =
+            offload_force_drop.exchange(0, std::memory_order_relaxed);
+        return window;
+    }
+};
+
+}  // namespace mooncake
