@@ -1,5 +1,7 @@
 #include "storage_backend.h"
 
+#include "log_summary.h"
+
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1725,6 +1727,11 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
                   << " elapsed_us=" << bucket_elapsed_us
                   << " preads=" << read_plans.size()
                   << " per_key_us=" << (read_plans.empty() ? 0 : bucket_elapsed_us / static_cast<int64_t>(read_plans.size()));
+        LogSummaryStats::Instance().RecordRead(
+            static_cast<int64_t>(read_plans.size()), 1,
+            static_cast<int64_t>(bucket_bytes),
+            static_cast<int64_t>(bucket_elapsed_us),
+            read_plans.size() == 1 ? 1 : 0);
         return std::nullopt;
     };
 
@@ -2518,6 +2525,8 @@ BucketStorageBackend::SelectEvictionCandidate() {
 BucketStorageBackend::PendingEviction BucketStorageBackend::PrepareEviction(
     int64_t required_size) {
     PendingEviction result;
+    // Timing for the [SSD-EVICT] per-tick summary (see log_summary.h).
+    const auto prepare_start_us = std::chrono::steady_clock::now();
 
     if (bucket_backend_config_.eviction_policy == BucketEvictionPolicy::NONE) {
         return result;
@@ -2615,13 +2624,25 @@ BucketStorageBackend::PendingEviction BucketStorageBackend::PrepareEviction(
         LOG(INFO) << "[Evict] prepared: buckets=" << result.buckets.size()
                   << " keys=" << result.keys.size()
                   << " total_after=" << total_size_;
+        LogSummaryStats::Instance().RecordSsdEvictPrepared(
+            static_cast<int64_t>(result.buckets.size()),
+            static_cast<int64_t>(result.keys.size()));
     }
+    LogSummaryStats::Instance().RecordSsdSizes(
+        static_cast<int64_t>(total_size_),
+        static_cast<int64_t>(bucket_backend_config_.max_total_size));
+    LogSummaryStats::Instance().RecordSsdEvictTrigger(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - prepare_start_us)
+            .count());
 
     return result;
 }
-
 void BucketStorageBackend::FinalizeEviction(const PendingEviction& pending) {
     namespace fs = std::filesystem;
+
+    // Timing for the [SSD-EVICT] per-tick summary (see log_summary.h).
+    const auto finalize_start_us = std::chrono::steady_clock::now();
 
     constexpr int kMaxSpinIterations = 1000;
     constexpr auto kMaxWaitTime = std::chrono::seconds(10);
@@ -2683,6 +2704,11 @@ void BucketStorageBackend::FinalizeEviction(const PendingEviction& pending) {
     if (!pending.buckets.empty()) {
         LOG(INFO) << "[Evict] finalized: deleted " << pending.buckets.size()
                   << " bucket(s)";
+        LogSummaryStats::Instance().RecordSsdEvictDeleted(
+            static_cast<int64_t>(pending.buckets.size()),
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - finalize_start_us)
+                .count());
     }
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -163,6 +165,15 @@ class FileStorage {
     std::shared_ptr<Client> client_;
     SsdMetric* ssd_metric_{nullptr};
     std::string local_rpc_addr_;
+    // Diagnostics for [OFFLOAD-TICK]: end of the previous offload tick's write
+    // phase and whether one was recorded, so the tick period and the duty cycle
+    // (write time / (write time + heartbeat sleep)) can be reported. Only ever
+    // touched by the heartbeat thread.
+    std::chrono::steady_clock::time_point last_offload_tick_end_{};
+    bool has_last_offload_tick_{false};
+    // [READ-SUM] emit gate (see FileStorage::Heartbeat).
+    std::atomic<int64_t> last_read_summary_ms_{0};
+    static constexpr int64_t kReadSummaryIntervalMs = 5000;
     // Pinned host memory pool for GPU D2H staging in OffloadObjects
     std::unique_ptr<PinnedBufferPool> pinned_buffer_pool_;
     std::shared_ptr<StorageBackendInterface> storage_backend_;
