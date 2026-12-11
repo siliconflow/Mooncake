@@ -819,6 +819,15 @@ class MasterService {
     void BatchEvict(double evict_ratio_target, double evict_ratio_lowerbound);
     void NoFBatchEvict(double evict_ratio_target,
                        double evict_ratio_lowerbound);
+
+    // Emits the fixed-format periodic INFO summary lines ([EVICT-GATE],
+    // [ALLOC-SUM], [OFFLOAD-Q]) at most once per kLogSummaryIntervalMs.
+    // Called from the eviction thread only; purely diagnostic, never mutates
+    // metadata. Exists so a whole incident window can be reconstructed from one
+    // log file instead of scraping /metrics.
+    void MaybeEmitPeriodicLogSummaries();
+    std::atomic<int64_t> last_log_summary_ms_{0};
+    static constexpr int64_t kLogSummaryIntervalMs = 5000;
     struct TenantQuotaEvictionResult {
         uint64_t freed_bytes{0};
         uint64_t evicted_objects{0};

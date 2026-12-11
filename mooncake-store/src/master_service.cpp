@@ -23,6 +23,7 @@
 
 #include "http_metadata_server.h"
 #include "master_metric_manager.h"
+#include "log_summary.h"
 #include "common.h"
 #include "segment.h"
 #ifdef USE_HTTP
@@ -5595,11 +5596,170 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     return {};
 }
 
+// ---------------------------------------------------------------------------
+// Periodic INFO summaries.
+//
+// These lines exist so a whole incident window can be reconstructed from a
+// single log file: the gate *inputs* ([EVICT-GATE]) are printed whether or not
+// eviction fires, the allocator extremes ([ALLOC-SUM]) are windowed instead of
+// one line per failure, and the offload backlog ([OFFLOAD-Q]) is the size of the
+// memory that is pinned for offload and therefore not evictable.
+// ---------------------------------------------------------------------------
+void MasterService::MaybeEmitPeriodicLogSummaries() {
+    const int64_t now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    int64_t last_ms = last_log_summary_ms_.load(std::memory_order_relaxed);
+    if (now_ms - last_ms < kLogSummaryIntervalMs) {
+        return;
+    }
+    if (!last_log_summary_ms_.compare_exchange_strong(
+            last_ms, now_ms, std::memory_order_relaxed)) {
+        return;
+    }
+
+    const double used_ratio =
+        MasterMetricManager::instance().get_global_mem_used_ratio();
+
+    // Per-segment occupancy extremes: a segment that is individually full will
+    // fail allocations even when the cluster-wide ratio still looks healthy.
+    double seg_min = 1.0;
+    double seg_max = 0.0;
+    int64_t seg_cnt = 0;
+    {
+        ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+        std::vector<std::string> segment_names;
+        if (segment_access.GetAllSegments(segment_names) == ErrorCode::OK) {
+            for (const auto& name : segment_names) {
+                const int64_t capacity = MasterMetricManager::instance()
+                                             .get_segment_total_mem_capacity(name);
+                if (capacity <= 0) {
+                    continue;
+                }
+                const int64_t allocated = MasterMetricManager::instance()
+                                              .get_segment_allocated_mem_size(name);
+                const double ratio = static_cast<double>(allocated) /
+                                     static_cast<double>(capacity);
+                if (seg_cnt == 0 || ratio < seg_min) {
+                    seg_min = ratio;
+                }
+                if (ratio > seg_max) {
+                    seg_max = ratio;
+                }
+                ++seg_cnt;
+            }
+        }
+    }
+
+    LOG(INFO) << "[EVICT-GATE] used=" << used_ratio
+              << " alloc=" << MasterMetricManager::instance().get_allocated_mem_size()
+              << " cap=" << MasterMetricManager::instance().get_total_mem_capacity()
+              << " seg_cnt=" << seg_cnt << " seg_used_min=" << seg_min
+              << " seg_used_max=" << seg_max
+              << " watermark=" << eviction_high_watermark_ratio_
+              << " evict_ratio=" << eviction_ratio_
+              << " need_evict=" << need_mem_eviction_.load()
+              << " force_evict=" << offload_force_evict_
+              << " offload_on_evict=" << offload_on_evict_
+              << " q_limit=" << offloading_queue_limit_;
+
+    // Allocation window. Skipped when idle so a quiet master stays quiet; the
+    // gate line above still ticks, so a gap in this line means "no allocation".
+    const auto alloc_window = LogSummaryStats::Instance().TakeAllocWindow();
+    if (alloc_window.ok > 0 || alloc_window.fail > 0) {
+        LOG(INFO) << "[ALLOC-SUM] ok=" << alloc_window.ok
+                  << " fail=" << alloc_window.fail
+                  << " ok_bytes=" << byte_size_to_string(alloc_window.ok_bytes)
+                  << " fail_bytes="
+                  << byte_size_to_string(alloc_window.fail_bytes)
+                  << " free_min="
+                  << (alloc_window.has_free_sample
+                          ? byte_size_to_string(alloc_window.free_min)
+                          : std::string("n/a"))
+                  << " largest_min="
+                  << (alloc_window.has_free_sample
+                          ? byte_size_to_string(alloc_window.largest_min)
+                          : std::string("n/a"))
+                  << " largest_max="
+                  << byte_size_to_string(alloc_window.largest_max);
+    }
+
+    const auto evict_window = LogSummaryStats::Instance().TakeEvictWindow();
+    if (evict_window.cycles > 0) {
+        LOG(INFO) << "[EVICT-SUM] cycles=" << evict_window.cycles
+                  << " evicted=" << evict_window.evicted
+                  << " freed=" << byte_size_to_string(evict_window.freed_bytes)
+                  << " offload_queued=" << evict_window.queued
+                  << " push_skip=" << evict_window.push_skip
+                  << " force_drop=" << evict_window.force_drop;
+    }
+
+    // Offload backlog: keys already queued for offload (hence pinned, hence not
+    // evictable) but not yet delivered to the client. `pinned` is the DRAM that
+    // is currently held hostage by that queue.
+    int64_t clients = 0;
+    int64_t depth = 0;
+    int64_t depth_max = 0;
+    int64_t promo_depth = 0;
+    int64_t disabled_clients = 0;
+    int64_t pinned_bytes = 0;
+    int64_t pinned_bytes_max = 0;
+    {
+        ScopedLocalDiskSegmentAccess access =
+            segment_manager_.getLocalDiskSegmentAccess();
+        auto& client_local_disk_segment = access.getClientLocalDiskSegment();
+        clients = static_cast<int64_t>(client_local_disk_segment.size());
+        for (auto& [client_id, segment] : client_local_disk_segment) {
+            (void)client_id;
+            if (segment == nullptr) {
+                continue;
+            }
+            int64_t client_depth = 0;
+            int64_t client_bytes = 0;
+            {
+                MutexLocker locker(&segment->offloading_mutex_);
+                if (!segment->enable_offloading) {
+                    ++disabled_clients;
+                }
+                client_depth =
+                    static_cast<int64_t>(segment->offloading_objects.size());
+                for (const auto& [storage_key, task] :
+                     segment->offloading_objects) {
+                    (void)storage_key;
+                    if (task.size > 0) {
+                        client_bytes += task.size;
+                    }
+                }
+                promo_depth +=
+                    static_cast<int64_t>(segment->promotion_objects.size());
+            }
+            depth += client_depth;
+            pinned_bytes += client_bytes;
+            if (client_depth > depth_max) {
+                depth_max = client_depth;
+            }
+            if (client_bytes > pinned_bytes_max) {
+                pinned_bytes_max = client_bytes;
+            }
+        }
+    }
+    LOG(INFO) << "[OFFLOAD-Q] clients=" << clients << " depth=" << depth
+              << " depth_max=" << depth_max
+              << " pinned=" << byte_size_to_string(pinned_bytes)
+              << " pinned_max=" << byte_size_to_string(pinned_bytes_max)
+              << " promo_depth=" << promo_depth
+              << " offload_disabled_clients=" << disabled_clients;
+}
+
 void MasterService::EvictionThreadFunc() {
     VLOG(1) << "action=eviction_thread_started";
 
     auto last_discard_time = std::chrono::system_clock::now();
     while (eviction_running_) {
+        // Diagnostic summaries first: they must be emitted even when the gate
+        // below does not fire, otherwise an incident window shows no state.
+        MaybeEmitPeriodicLogSummaries();
         const auto now = std::chrono::system_clock::now();
         double used_ratio =
             MasterMetricManager::instance().get_global_mem_used_ratio();
@@ -7204,6 +7364,16 @@ void MasterService::BatchEvict(double evict_ratio_target,
     long offload_deferred_count = 0;
     long offload_cap_forced_count = 0;    // #keys force-evicted due to cap
     long offload_push_failed_forced = 0;  // #keys force-evicted on push fail
+    // #keys that already had a LOCAL_DISK replica, so their memory could be
+    // released without any offload (the cheap path of this cycle).
+    long offload_direct_count = 0;
+    // #keys whose offload could not be queued while force_evict is off: the
+    // cycle skips them and frees nothing for them. Counted so [EVICT-SUM] can
+    // show "eviction is running but reclaiming nothing".
+    long offload_push_failed_skipped = 0;
+    const auto evict_sum_start = std::chrono::steady_clock::now();
+    const double used_ratio_before =
+        MasterMetricManager::instance().get_global_mem_used_ratio();
     const long offload_cap =
         offload_on_evict_
             ? static_cast<long>(offloading_queue_limit_ * offload_cap_ratio_)
@@ -7227,6 +7397,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
 
         // LOCAL_DISK replica already exists — safe to delete MEMORY immediately
         if (has_local_disk_replica(metadata)) {
+            offload_direct_count++;
             return evict_replicas(metadata, deferred_replicas);
         }
 
@@ -7291,6 +7462,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
             offload_push_failed_forced++;
             return evict_replicas(metadata, deferred_replicas);
         }
+        offload_push_failed_skipped++;
         return 0;
     };
 
@@ -7707,7 +7879,24 @@ void MasterService::BatchEvict(double evict_ratio_target,
               << (total_eviction_base > 0
                       ? (double)evicted_count / total_eviction_base
                       : 0.0)
-              << ", target_evict_ratio=" << evict_ratio_target;
+              << ", target_evict_ratio=" << evict_ratio_target
+              << ", candidates=" << candidates.size()
+              << ", used_before=" << used_ratio_before
+              << ", used_after="
+              << MasterMetricManager::instance().get_global_mem_used_ratio()
+              << ", freed=" << byte_size_to_string(total_freed_size)
+              << ", offload_q=" << offload_deferred_count
+              << ", offload_direct=" << offload_direct_count
+              << ", push_skip=" << offload_push_failed_skipped
+              << ", force_drop=" << offload_cap_forced_count
+              << ", dur_ms="
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - evict_sum_start)
+                     .count();
+    LogSummaryStats::Instance().RecordEviction(
+        evicted_count, static_cast<int64_t>(total_freed_size),
+        offload_deferred_count, offload_push_failed_skipped,
+        offload_cap_forced_count + offload_push_failed_forced);
     if (offload_on_evict_ && evicted_count == 0 && offload_deferred_count > 0) {
         LOG(WARNING) << "[EVICT] No memory freed this cycle; "
                      << offload_deferred_count
