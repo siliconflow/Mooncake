@@ -590,7 +590,9 @@ std::optional<OffsetAllocationHandle> OffsetAllocator::allocate(size_t size) {
         // Log metrics to help understand why allocation failed
         // Note: We're already holding m_mutex, so use internal method
         OffsetAllocatorMetrics metrics = get_metrics_internal();
-        VLOG(1) << "OffsetAllocator allocation failed: size=" << size
+        // Per-allocation detail: only useful when hand-debugging fragmentation.
+        // Aggregated numbers are emitted as [ALLOC-SUM] by the master.
+        VLOG(2) << "OffsetAllocator allocation failed: size=" << size
                 << ", fake_size=" << fake_size << ", " << metrics;
         return std::nullopt;
     }

@@ -24,7 +24,7 @@ AllocatedBuffer::~AllocatedBuffer() {
     auto alloc = allocator_.lock();
     if (alloc) {
         alloc->deallocate(this);
-        VLOG(1) << "buf_handle_deallocated size=" << size_;
+        VLOG(3) << "buf_handle_deallocated size=" << size_;
     }
 }
 
@@ -129,7 +129,7 @@ std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
         size_t padding_size = std::max(size, kMinSliceSize);
         buffer = memory_allocator_->allocate(pool_id_, padding_size);
         if (!buffer) {
-            VLOG(1) << "allocation_failed size=" << size
+            VLOG(2) << "allocation_failed size=" << size
                     << " segment=" << segment_name_
                     << " current_size=" << cur_size_;
             return nullptr;
@@ -141,7 +141,7 @@ std::unique_ptr<AllocatedBuffer> CachelibBufferAllocator::allocate(
         LOG(ERROR) << "allocation_unknown_exception";
         return nullptr;
     }
-    VLOG(1) << "allocation_succeeded size=" << size
+    VLOG(3) << "allocation_succeeded size=" << size
             << " segment=" << segment_name_ << " address=" << buffer;
     cur_size_.fetch_add(size);
     if (replica_type_ == ReplicaType::MEMORY) {
@@ -245,7 +245,7 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
         // Allocate memory using OffsetAllocator
         auto allocation_handle = offset_allocator_->allocate(size);
         if (!allocation_handle) {
-            VLOG(1) << "allocation_failed size=" << size
+            VLOG(2) << "allocation_failed size=" << size
                     << " segment=" << segment_name_
                     << " current_size=" << cur_size_;
             return nullptr;
@@ -258,7 +258,7 @@ std::unique_ptr<AllocatedBuffer> OffsetBufferAllocator::allocate(size_t size) {
         // OffsetAllocationHandle
         allocated_buffer = std::make_unique<AllocatedBuffer>(
             shared_from_this(), buffer_ptr, size, std::move(allocation_handle));
-        VLOG(1) << "allocation_succeeded size=" << size
+        VLOG(3) << "allocation_succeeded size=" << size
                 << " segment=" << segment_name_ << " address=" << buffer_ptr;
     } catch (const std::exception& e) {
         LOG(ERROR) << "allocation_exception error=" << e.what();
@@ -293,7 +293,7 @@ void OffsetBufferAllocator::deallocate(AllocatedBuffer* handle) {
             MasterMetricManager::instance().dec_allocated_nof_size(
                 segment_name_, freed_size);
         }
-        VLOG(1) << "deallocation_succeeded address=" << handle->data()
+        VLOG(3) << "deallocation_succeeded address=" << handle->data()
                 << " size=" << freed_size << " segment=" << segment_name_;
     } catch (const std::exception& e) {
         LOG(ERROR) << "deallocation_exception error=" << e.what();
@@ -406,7 +406,7 @@ void* SimpleAllocator::allocate(size_t size) {
             LOG(WARNING) << "allocation_failed size=" << size;
             return nullptr;
         }
-        VLOG(1) << "allocation_succeeded size=" << size << " address=" << ptr;
+        VLOG(3) << "allocation_succeeded size=" << size << " address=" << ptr;
         return ptr;
     } catch (const std::exception& e) {
         LOG(ERROR) << "allocation_exception error=" << e.what();
@@ -427,7 +427,7 @@ void SimpleAllocator::deallocate(void* ptr, size_t size) {
 
     try {
         memory_allocator_->free(ptr);
-        VLOG(1) << "deallocation_succeeded size=" << size << " address=" << ptr;
+        VLOG(3) << "deallocation_succeeded size=" << size << " address=" << ptr;
     } catch (const std::exception& e) {
         LOG(ERROR) << "deallocation_exception error=" << e.what();
     } catch (...) {

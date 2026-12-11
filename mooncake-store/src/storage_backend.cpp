@@ -1482,7 +1482,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
     // which remain alive until this function returns (~line bucket_guards
     // destructor), keeping inflight_reads_ > 0 throughout the I/O phase.
 
-    VLOG(1) << "action=batchload_start"
+    VLOG(2) << "action=batchload_start"
               << " keys=" << batch_object.size()
               << " buckets=" << bucket_read_plans.size();
     {
@@ -1494,7 +1494,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
             batch_total_bytes += b_bytes;
             oss << " b" << bid << "=" << plans.size() << "/" << b_bytes;
         }
-        VLOG(1) << oss.str();
+        VLOG(3) << oss.str();   // per-bucket plan dump: VLOG(3) only
     }
 
     // Step 2: Perform IO without holding any locks.
@@ -1710,7 +1710,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
             ++idx;
         }
 
-        VLOG(1) << "bucket_id=" << bucket_id
+        VLOG(3) << "bucket_id=" << bucket_id
                 << " preads_before_merge=" << read_plans.size()
                 << " preads_after_merge=" << pread_count_after_merge
                 << " merge_groups=" << merge_group_count;
@@ -1718,7 +1718,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - bucket_io_start)
                 .count();
-        VLOG(1) << "action=batchload_bucket_done"
+        VLOG(3) << "action=batchload_bucket_done"
                   << " bucket_id=" << bucket_id
                   << " keys=" << read_plans.size()
                   << " bytes=" << bucket_bytes
@@ -1743,7 +1743,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
         std::max<uint32_t>(1, file_storage_config_.offload_read_threads);
     const bool use_parallel = (read_threads > 1 && n > 1);
 
-    VLOG(1) << "action=batchload_dispatch buckets=" << n
+    VLOG(2) << "action=batchload_dispatch buckets=" << n
             << " threads=" << read_threads
             << " parallel=" << (use_parallel ? "true" : "false");
 
@@ -1800,7 +1800,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - batch_start)
             .count();
-    VLOG(1) << "action=batchload_done"
+    VLOG(2) << "action=batchload_done"
               << " keys=" << batch_object.size()
               << " buckets=" << bucket_read_plans.size()
               << " total_bytes=" << batch_total_bytes
@@ -2184,7 +2184,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
                         static_cast<int64_t>(bucket_keys.size());
                     residue_count -= bucket_keys_count;
                     buckets_keys.push_back(std::move(bucket_keys));
-                    VLOG(1) << "[OFFLOAD-PARTIAL] flushed partial bucket at "
+                    VLOG(2) << "[OFFLOAD-PARTIAL] flushed partial bucket at "
                                "input end: keys="
                             << bucket_keys_count
                             << " data_size=" << bucket_data_size
@@ -2234,7 +2234,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::GroupOffloadingKeysByBucket(
         auto bucket_keys_count = static_cast<int64_t>(bucket_keys.size());
         residue_count -= bucket_keys_count;
         buckets_keys.push_back(std::move(bucket_keys));
-        VLOG(1) << "Group objects with total object count: " << total_count
+        VLOG(2) << "Group objects with total object count: " << total_count
                 << ", current bucket object count: " << bucket_keys_count
                 << ", current bucket data size: " << bucket_data_size
                 << ", grouped bucket count: " << buckets_keys.size()

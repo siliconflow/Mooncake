@@ -2136,7 +2136,7 @@ std::vector<tl::expected<bool, ErrorCode>> MasterService::BatchExistKey(
             const auto& key = keys[i];
             auto it = tenant_state.metadata.find(key);
             if (it == tenant_state.metadata.end() || !it->second.IsValid()) {
-                VLOG(1) << "key=" << key << ", tenant_id=" << normalized_tenant
+                VLOG(2) << "key=" << key << ", tenant_id=" << normalized_tenant
                         << ", info=object_not_found";
                 results[i] = false;
                 continue;
@@ -2786,7 +2786,7 @@ auto MasterService::AllocateAndInsertMetadata(
             ssd_provider);
 
         if (!allocation_result.has_value()) {
-            VLOG(1) << "Failed to allocate replicas for key=" << key
+            VLOG(2) << "Failed to allocate replicas for key=" << key
                     << ", error: " << allocation_result.error();
             if (allocation_result.error() == ErrorCode::INVALID_PARAMS) {
                 abort_reserved_quota();
@@ -2875,7 +2875,7 @@ auto MasterService::AllocateAndInsertMetadata(
     std::vector<Replica::Descriptor> replica_list;
     replica_list.reserve(replicas.size());
     int i = 0;
-    VLOG(1) << "PutStart, create replicas: client_id=" << client_id
+    VLOG(2) << "PutStart, create replicas: client_id=" << client_id
             << ", key=" << key << ", value_length=" << value_length;
     for (const auto& replica : replicas) {
         const auto desc = replica.get_descriptor();
@@ -2883,13 +2883,13 @@ auto MasterService::AllocateAndInsertMetadata(
 
         if (replica.is_memory_replica()) {
             const auto& mem_desc = desc.get_memory_descriptor();
-            VLOG(1) << "Replica #" << ++i << ": buffer_address="
+            VLOG(3) << "Replica #" << ++i << ": buffer_address="
                     << mem_desc.buffer_descriptor.buffer_address_
                     << ", transport_endpoint="
                     << mem_desc.buffer_descriptor.transport_endpoint_;
         } else if (replica.is_nof_replica()) {
             const auto& nof_desc = desc.get_nof_descriptor();
-            VLOG(1) << "Replica #" << ++i << ": buffer_address="
+            VLOG(3) << "Replica #" << ++i << ": buffer_address="
                     << nof_desc.buffer_descriptor.buffer_address_
                     << ", transport_endpoint="
                     << nof_desc.buffer_descriptor.transport_endpoint_;
@@ -2959,7 +2959,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    VLOG(1) << "key=" << key << ", value_length=" << slice_length
+    VLOG(3) << "key=" << key << ", value_length=" << slice_length
             << ", config=" << config << ", action=put_start_begin";
 
     auto group_id_result = GetGroupIdForKey(config, 1, 0);

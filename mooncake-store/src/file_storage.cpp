@@ -393,7 +393,7 @@ tl::expected<FileStorage::BatchGetResult, ErrorCode> FileStorage::BatchGet(
     auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
                             end_time - start_time)
                             .count();
-    VLOG(1) << "Time taken for FileStorage::BatchGet: " << elapsed_time
+    VLOG(3) << "Time taken for FileStorage::BatchGet: " << elapsed_time
             << "us, key size: " << keys.size() << ", batch_id: " << batch_id;
     return batch_result;
 }
@@ -1060,7 +1060,7 @@ FileStorage::PromotionExecutionResult FileStorage::ProcessPromotionTask(
     }
 
     result.completed = true;
-    VLOG(1) << "Promotion completed for key=" << key << ", size=" << size;
+    VLOG(2) << "Promotion completed for key=" << key << ", size=" << size;
     return result;
 }
 
@@ -1137,7 +1137,7 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoad(
     auto elapsed_time = std::chrono::duration_cast<std::chrono::microseconds>(
                             end_time - start_time)
                             .count();
-    VLOG(1) << "Time taken for BatchStore: " << elapsed_time
+    VLOG(2) << "Time taken for BatchStore: " << elapsed_time
             << "us,with keys count: " << batch_object.size();
     if (!result) {
         LOG(ERROR) << "Batch load object failed,err_code = " << result.error();
@@ -1303,7 +1303,7 @@ bool FileStorage::ReleaseBuffer(uint64_t batch_id) {
     MutexLocker locker(&client_buffer_mutex_);
     auto it = client_buffer_allocated_batches_.find(batch_id);
     if (it != client_buffer_allocated_batches_.end()) {
-        VLOG(1) << "Releasing buffer for batch_id: " << batch_id
+        VLOG(3) << "Releasing buffer for batch_id: " << batch_id
                 << " (transfer completed)";
         client_buffer_allocated_batches_.erase(it);
         return true;

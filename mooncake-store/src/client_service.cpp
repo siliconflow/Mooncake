@@ -3066,7 +3066,7 @@ tl::expected<void, ErrorCode> Client::BatchGetOffloadObject(
         LOG(ERROR) << "Failed to submit transfer operation";
         return tl::make_unexpected(ErrorCode::TRANSFER_FAIL);
     }
-    VLOG(1) << "Using transfer strategy: " << future->strategy();
+    VLOG(2) << "Using transfer strategy: " << future->strategy();
     auto result = future->get();
     if (result != ErrorCode::OK) {
         LOG(ERROR) << "Transfer failed, error code is " << result;
@@ -3473,7 +3473,7 @@ ErrorCode Client::TransferData(const Replica::Descriptor& replica_descriptor,
         return ErrorCode::TRANSFER_FAIL;
     }
 
-    VLOG(1) << "Using transfer strategy: " << future->strategy();
+    VLOG(2) << "Using transfer strategy: " << future->strategy();
 
     return future->get();
 }
@@ -3493,7 +3493,7 @@ ErrorCode Client::TransferReadInternal(
         return ErrorCode::TRANSFER_FAIL;
     }
 
-    VLOG(1) << "Using transfer strategy: " << future->strategy();
+    VLOG(2) << "Using transfer strategy: " << future->strategy();
 
     return future->get();
 }

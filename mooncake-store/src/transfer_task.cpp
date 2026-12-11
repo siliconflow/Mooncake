@@ -874,8 +874,12 @@ void TransferEngineOperationState::wait_for_completion() {
                    << batch_id_;
     }
 #else
-    VLOG(1) << "Starting transfer engine polling for batch " << batch_id_;
+    VLOG(2) << "Starting transfer engine polling for batch " << batch_id_;
 
+    // Poll iterations are counted so the busy-spin trace below stays bounded:
+    // one line per 1000 spins instead of one per spin (that used to be ~20x
+    // per transfer and dominated the log volume under load).
+    uint64_t poll_iters = 0;
     while (true) {
         if (getCurrentTimeInMilli() - start_ts_ > timeout_milliseconds) {
             LOG(ERROR) << "Failed to complete transfers after "
@@ -888,14 +892,17 @@ void TransferEngineOperationState::wait_for_completion() {
         std::unique_lock<std::mutex> lock(mutex_);
         check_task_status();
         if (result_.has_value()) {
-            VLOG(1) << "Transfer engine operation completed for batch "
+            VLOG(2) << "Transfer engine operation completed for batch "
                     << batch_id_
-                    << " with result: " << static_cast<int>(result_.value());
+                    << " with result: " << static_cast<int>(result_.value())
+                    << " polls=" << poll_iters;
             break;
         }
         // Continue polling
-        VLOG(1) << "Transfer engine operation still pending for batch "
-                << batch_id_;
+        if ((++poll_iters % 1000) == 0) {
+            VLOG(2) << "Transfer engine operation still pending for batch "
+                    << batch_id_ << " polls=" << poll_iters;
+        }
     }
 #endif
 }
