@@ -1,6 +1,7 @@
 #include "file_storage.h"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "aligned_client_buffer.hpp"
+#include "log_summary.h"
 #include "storage_backend.h"
 #include "client_metric.h"
 #include "utils.h"
@@ -403,6 +405,22 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
     if (offloading_objects.empty()) {
         return {};
     }
+    // ---- per-tick diagnostics -------------------------------------------------
+    // One line per offload tick instead of one line per bucket (the per-bucket
+    // logs used to be ~190k lines per 4min window on a single store-server and
+    // drowned the log collector). See docs/logging-optimization-for-ssd-offload.md.
+    const auto tick_start = std::chrono::steady_clock::now();
+    int64_t tick_bytes = 0;
+    {
+        int64_t total_bytes = 0;
+        for (const auto& task : offloading_objects) {
+            if (task.size > 0) total_bytes += task.size;
+        }
+        tick_bytes = total_bytes;
+    }
+    std::atomic<int64_t> query_us_sum{0};
+    std::atomic<int64_t> offload_us_sum{0};
+    // -------------------------------------------------------------------------
     std::unordered_map<std::string, int64_t> storage_object_sizes;
     std::unordered_map<std::string, OffloadTaskItem> task_by_storage_key;
     storage_object_sizes.reserve(offloading_objects.size());
@@ -432,6 +450,7 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         }
         buckets_keys.emplace_back(std::move(keys));
     }
+    const auto group_end = std::chrono::steady_clock::now();
 
     auto complete_handler =
         [this, &task_by_storage_key](
@@ -494,8 +513,14 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
             std::unordered_map<std::string, std::vector<Slice>>
                 user_batch_object;
+            const auto query_begin = std::chrono::steady_clock::now();
             auto query_result = BatchQuerySegmentSlices(user_keys, tenant_id,
                                                         user_batch_object);
+            query_us_sum.fetch_add(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - query_begin)
+                    .count(),
+                std::memory_order_relaxed);
             // BatchQuerySegmentSlices is now best-effort: it always returns
             // OK. Keys present in user_batch_object go to batch_object; the
             // rest are reported as failed.
@@ -603,8 +628,14 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             }
             return res;
         };
+        const auto offload_begin = std::chrono::steady_clock::now();
         auto offload_res = storage_backend_->BatchOffload(
             host_batch_object, bucket_complete_handler, eviction_handler);
+        offload_us_sum.fetch_add(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - offload_begin)
+                .count(),
+            std::memory_order_relaxed);
 
         // Release staging buffers back to pool.
         for (auto& buf : staging_bufs) {
@@ -682,6 +713,75 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
             return tl::make_unexpected(first_error.value());
         }
     }
+
+    // ---- [OFFLOAD-TICK] / [SSD-EVICT] --------------------------------------
+    // Emitted once per heartbeat-driven offload tick. This single pair of lines
+    // replaces what used to be several hundred per-bucket VLOG(1) lines and
+    // carries the numbers needed to reason about the DRAM->SSD pipeline:
+    //   keys/buckets/bytes : how much the master handed over this tick
+    //   group/query/write/notify_us : where the time went
+    //   period_ms/duty     : real drain cadence (write time / (write + sleep))
+    //   evicted_ssd/evict_us : SSD-side eviction forced by this tick
+    {
+        const auto write_end = std::chrono::steady_clock::now();
+        const int64_t group_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(group_end -
+                                                                  tick_start)
+                .count();
+        const int64_t write_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(write_end -
+                                                                  group_end)
+                .count();
+        const int64_t total_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(write_end -
+                                                                  tick_start)
+                .count();
+
+        int64_t period_ms = 0;
+        double duty = 0.0;
+        if (has_last_offload_tick_) {
+            period_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            tick_start - last_offload_tick_end_)
+                            .count();
+            if (period_ms > 0) {
+                duty = static_cast<double>(total_us) /
+                       (static_cast<double>(period_ms) * 1000.0);
+                if (duty > 1.0) duty = 1.0;
+            }
+        }
+        last_offload_tick_end_ = write_end;
+        has_last_offload_tick_ = true;
+
+        LOG(INFO) << "[OFFLOAD-TICK] keys=" << task_by_storage_key.size()
+                  << " buckets=" << buckets_keys.size()
+                  << " bytes=" << byte_size_to_string(
+                                        static_cast<uint64_t>(tick_bytes))
+                  << " group_us=" << group_us
+                  << " query_us="
+                  << query_us_sum.load(std::memory_order_relaxed)
+                  << " write_us=" << write_us
+                  << " notify_us=" << offload_us_sum.load(
+                                             std::memory_order_relaxed)
+                  << " failed=" << failed_tasks.size()
+                  << " period_ms=" << period_ms << " duty=" << duty
+                  << " hb_interval_s="
+                  << config_.heartbeat_interval_seconds;
+
+        const auto ssd_evict =
+            LogSummaryStats::Instance().TakeSsdEvictWindow();
+        LOG(INFO) << "[SSD-EVICT] triggered=" << ssd_evict.triggered
+                  << " prepared_buckets=" << ssd_evict.prepared_buckets
+                  << " prepared_keys=" << ssd_evict.prepared_keys
+                  << " deleted_buckets=" << ssd_evict.deleted_buckets
+                  << " evict_us=" << ssd_evict.evict_us
+                  << " ssd_used="
+                  << byte_size_to_string(
+                         static_cast<uint64_t>(ssd_evict.total_size))
+                  << " ssd_quota="
+                  << byte_size_to_string(
+                         static_cast<uint64_t>(ssd_evict.quota));
+    }
+    // ------------------------------------------------------------------------
 
     // Keys skipped by GroupOffloadingKeysByBucket don't appear in any bucket,
     // so they never reach BatchOffload or complete_handler.
@@ -825,6 +925,47 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Always called, even when offloading_objects is empty, so promotion
     // backlog can drain independently of the offload path.
     (void)ProcessPromotionTasks();
+
+    // [READ-SUM]: windowed SSD read aggregate, emitted from this single thread so
+    // the line order is stable. Replaces the per-bucket read logs (which used to
+    // be ~190k lines per 4min window on this pod).
+    {
+        const int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        int64_t last_ms =
+            last_read_summary_ms_.load(std::memory_order_relaxed);
+        if (now_ms - last_ms >= kReadSummaryIntervalMs &&
+            last_read_summary_ms_.compare_exchange_strong(
+                last_ms, now_ms, std::memory_order_relaxed)) {
+            const auto read_window =
+                LogSummaryStats::Instance().TakeReadWindow();
+            if (read_window.calls > 0) {
+                const double thr_mb_s =
+                    read_window.us_sum > 0
+                        ? (static_cast<double>(read_window.bytes) / 1024.0 /
+                           1024.0) /
+                              (static_cast<double>(read_window.us_sum) / 1e6)
+                        : 0.0;
+                const double single_key_ratio =
+                    read_window.buckets > 0
+                        ? static_cast<double>(read_window.single_key_buckets) /
+                              static_cast<double>(read_window.buckets)
+                        : 0.0;
+                LOG(INFO) << "[READ-SUM] calls=" << read_window.calls
+                          << " keys=" << read_window.keys
+                          << " buckets=" << read_window.buckets
+                          << " bytes="
+                          << byte_size_to_string(
+                                 static_cast<uint64_t>(read_window.bytes))
+                          << " single_key_bucket_ratio=" << single_key_ratio
+                          << " read_us_sum=" << read_window.us_sum
+                          << " read_us_max=" << read_window.us_max
+                          << " agg_thr_mb_s=" << thr_mb_s;
+            }
+        }
+    }
 
     // TODO(eviction): Implement an LRU eviction mechanism to manage local
     // storage capacity.

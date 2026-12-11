@@ -40,6 +40,25 @@ struct LogSummaryStats {
     std::atomic<int64_t> offload_push_skip{0};
     std::atomic<int64_t> offload_force_drop{0};
 
+    // ---- SSD read window (client side, fed by BucketStorageBackend::BatchLoad)
+    // ----
+    std::atomic<int64_t> read_calls{0};
+    std::atomic<int64_t> read_keys{0};
+    std::atomic<int64_t> read_buckets{0};
+    std::atomic<int64_t> read_bytes{0};
+    std::atomic<int64_t> read_us_sum{0};
+    std::atomic<int64_t> read_us_max{0};
+    std::atomic<int64_t> read_single_key_buckets{0};
+
+    // ---- SSD eviction window (client side, fed by BucketStorageBackend) ----
+    std::atomic<int64_t> ssd_evict_triggered{0};
+    std::atomic<int64_t> ssd_evict_prepared_buckets{0};
+    std::atomic<int64_t> ssd_evict_prepared_keys{0};
+    std::atomic<int64_t> ssd_evict_deleted_buckets{0};
+    std::atomic<int64_t> ssd_evict_us{0};
+    std::atomic<int64_t> ssd_total_size{0};
+    std::atomic<int64_t> ssd_quota{0};
+
     static LogSummaryStats& Instance() {
         static LogSummaryStats instance;
         return instance;
@@ -145,6 +164,87 @@ struct LogSummaryStats {
             offload_push_skip.exchange(0, std::memory_order_relaxed);
         window.force_drop =
             offload_force_drop.exchange(0, std::memory_order_relaxed);
+        return window;
+    }
+
+    struct ReadWindow {
+        int64_t calls = 0;
+        int64_t keys = 0;
+        int64_t buckets = 0;
+        int64_t bytes = 0;
+        int64_t us_sum = 0;
+        int64_t us_max = 0;
+        int64_t single_key_buckets = 0;
+    };
+
+    void RecordRead(int64_t keys, int64_t buckets, int64_t bytes,
+                    int64_t elapsed_us, int64_t single_key_buckets) {
+        read_calls.fetch_add(1, std::memory_order_relaxed);
+        read_keys.fetch_add(keys, std::memory_order_relaxed);
+        read_buckets.fetch_add(buckets, std::memory_order_relaxed);
+        read_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        read_us_sum.fetch_add(elapsed_us, std::memory_order_relaxed);
+        AtomicMax(read_us_max, elapsed_us);
+        read_single_key_buckets.fetch_add(single_key_buckets,
+                                          std::memory_order_relaxed);
+    }
+
+    ReadWindow TakeReadWindow() {
+        ReadWindow window;
+        window.calls = read_calls.exchange(0, std::memory_order_relaxed);
+        window.keys = read_keys.exchange(0, std::memory_order_relaxed);
+        window.buckets = read_buckets.exchange(0, std::memory_order_relaxed);
+        window.bytes = read_bytes.exchange(0, std::memory_order_relaxed);
+        window.us_sum = read_us_sum.exchange(0, std::memory_order_relaxed);
+        window.us_max = read_us_max.exchange(0, std::memory_order_relaxed);
+        window.single_key_buckets =
+            read_single_key_buckets.exchange(0, std::memory_order_relaxed);
+        return window;
+    }
+
+    struct SsdEvictWindow {
+        int64_t triggered = 0;
+        int64_t prepared_buckets = 0;
+        int64_t prepared_keys = 0;
+        int64_t deleted_buckets = 0;
+        int64_t evict_us = 0;
+        int64_t total_size = 0;
+        int64_t quota = 0;
+    };
+
+    void RecordSsdEvictTrigger(int64_t elapsed_us) {
+        ssd_evict_triggered.fetch_add(1, std::memory_order_relaxed);
+        ssd_evict_us.fetch_add(elapsed_us, std::memory_order_relaxed);
+    }
+
+    void RecordSsdEvictPrepared(int64_t buckets, int64_t keys) {
+        ssd_evict_prepared_buckets.fetch_add(buckets, std::memory_order_relaxed);
+        ssd_evict_prepared_keys.fetch_add(keys, std::memory_order_relaxed);
+    }
+
+    void RecordSsdEvictDeleted(int64_t buckets, int64_t elapsed_us) {
+        ssd_evict_deleted_buckets.fetch_add(buckets, std::memory_order_relaxed);
+        ssd_evict_us.fetch_add(elapsed_us, std::memory_order_relaxed);
+    }
+
+    void RecordSsdSizes(int64_t total_size, int64_t quota) {
+        ssd_total_size.store(total_size, std::memory_order_relaxed);
+        ssd_quota.store(quota, std::memory_order_relaxed);
+    }
+
+    SsdEvictWindow TakeSsdEvictWindow() {
+        SsdEvictWindow window;
+        window.triggered =
+            ssd_evict_triggered.exchange(0, std::memory_order_relaxed);
+        window.prepared_buckets =
+            ssd_evict_prepared_buckets.exchange(0, std::memory_order_relaxed);
+        window.prepared_keys =
+            ssd_evict_prepared_keys.exchange(0, std::memory_order_relaxed);
+        window.deleted_buckets =
+            ssd_evict_deleted_buckets.exchange(0, std::memory_order_relaxed);
+        window.evict_us = ssd_evict_us.exchange(0, std::memory_order_relaxed);
+        window.total_size = ssd_total_size.load(std::memory_order_relaxed);
+        window.quota = ssd_quota.load(std::memory_order_relaxed);
         return window;
     }
 };
