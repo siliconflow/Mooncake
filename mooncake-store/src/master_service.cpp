@@ -7965,7 +7965,16 @@ void MasterService::BatchEvict(double evict_ratio_target,
               << ", offload_q=" << offload_deferred_count
               << ", offload_direct=" << offload_direct_count
               << ", push_skip=" << offload_push_failed_skipped
-              << ", force_drop=" << offload_cap_forced_count
+              // force_drop is the sum of both force-evict paths, matching
+              // [EVICT-SUM]; the split is appended so a cycle where the queue
+              // cap was hit is distinguishable from one where the push itself
+              // failed. With offload_force_evict=false the old single counter
+              // here silently reported 0 even when keys were force-dropped on
+              // push failure.
+              << ", force_drop="
+              << (offload_cap_forced_count + offload_push_failed_forced)
+              << ", force_cap=" << offload_cap_forced_count
+              << ", force_push=" << offload_push_failed_forced
               << ", dur_ms="
               << std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::steady_clock::now() - evict_sum_start)
