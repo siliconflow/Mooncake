@@ -65,6 +65,15 @@ static int selectPeerDevice(RdmaTransport::SegmentDesc *peer_segment_desc,
                                        buffer_id, device_id, retry_count);
 }
 
+static bool isValidPeerDevice(const RdmaTransport::SegmentDesc &desc,
+                              int buffer_id, int device_id) {
+    if (buffer_id < 0 || static_cast<size_t>(buffer_id) >= desc.buffers.size())
+        return false;
+    if (device_id < 0 || static_cast<size_t>(device_id) >= desc.devices.size())
+        return false;
+    return static_cast<size_t>(device_id) < desc.buffers[buffer_id].rkey.size();
+}
+
 static bool workerCanPost(int thread_id) {
     return kTransferWorkerCount == 1 || thread_id != 0;
 }
@@ -188,8 +197,16 @@ int WorkerPool::submitPostSend(
                 continue;
             }
         }
-        if (!peer_segment_desc) {
+        if (!peer_segment_desc ||
+            !isValidPeerDevice(*peer_segment_desc, buffer_id, device_id)) {
             slice->markFailed();
+            continue;
+        }
+        // Bypass paused peer rails on initial submission; see also
+        // performPostSend() and redispatch().
+        if (!selectUnpausedRail(*peer_segment_desc, buffer_id, device_id)) {
+            slice->markFailed();  // All rails unavailable
+            all_rails_failed_count++;
             continue;
         }
         slice->rdma.dest_rkey =
@@ -197,31 +214,6 @@ int WorkerPool::submitPostSend(
         auto peer_nic_path =
             MakeNicPath(peer_segment_desc->nicPathServerName(),
                         peer_segment_desc->devices[device_id].name);
-
-        // If selected rail is paused, try alternative devices
-        if (!isRailAvailable(peer_nic_path)) {
-            bool found = false;
-            for (size_t alt_dev_id = 0;
-                 alt_dev_id < peer_segment_desc->devices.size(); ++alt_dev_id) {
-                if (alt_dev_id == (size_t)device_id) continue;
-                auto alt_path =
-                    MakeNicPath(peer_segment_desc->name,
-                                peer_segment_desc->devices[alt_dev_id].name);
-                if (isRailAvailable(alt_path)) {
-                    device_id = alt_dev_id;
-                    slice->rdma.dest_rkey =
-                        peer_segment_desc->buffers[buffer_id].rkey[device_id];
-                    peer_nic_path = alt_path;
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) {
-                slice->markFailed();  // All rails unavailable
-                all_rails_failed_count++;
-                continue;
-            }
-        }
 
         slice->peer_nic_path = peer_nic_path;
         if (globalConfig().log_rdma_slice_affinity) {
@@ -344,6 +336,18 @@ void WorkerPool::performPostSend(int thread_id) {
         processed_slice_count_.fetch_add(entry.second.size());
         entry.second.clear();
 #else
+        // Reroute slices queued before this peer rail was paused instead of
+        // reconnecting or posting to the failed peer NIC (handled in
+        // redispatch()).
+        if (!isRailAvailable(entry.first)) {
+            LOG_EVERY_N(WARNING, 1000)
+                << "Deferring " << entry.second.size()
+                << " slices on paused rail: peer=" << entry.first;
+            failed_slice_list.insert(failed_slice_list.end(),
+                                     entry.second.begin(), entry.second.end());
+            entry.second.clear();
+            continue;
+        }
 #ifdef CONFIG_CACHE_ENDPOINT
         auto &endpoint = endpoint_map[entry.first];
         if (endpoint == nullptr || !endpoint->active())
@@ -490,10 +494,13 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
         } else {
             auto &peer_segment_desc = segment_desc_map[slice->target_id];
             int buffer_id, device_id;
+            // Honor the same peer rail cooldown as submitPostSend() so retries
+            // do not keep selecting a paused peer NIC.
             if (!peer_segment_desc ||
                 selectPeerDevice(peer_segment_desc.get(), slice->rdma.dest_addr,
                                  slice->length, context_.deviceName(),
-                                 buffer_id, device_id, slice->rdma.retry_cnt)) {
+                                 buffer_id, device_id, slice->rdma.retry_cnt) ||
+                !selectUnpausedRail(*peer_segment_desc, buffer_id, device_id)) {
                 slice->markFailed();
                 processed_slice_count_++;
                 continue;
@@ -696,15 +703,45 @@ void WorkerPool::monitorWorker() {
     }
 }
 
+// Shared by submitPostSend() and redispatch() to bypass paused peer rails
+// using nicPathServerName() consistently.
+bool WorkerPool::selectUnpausedRail(const TransferMetadata::SegmentDesc &desc,
+                                    int buffer_id, int &device_id) {
+    if (buffer_id < 0 || static_cast<size_t>(buffer_id) >= desc.buffers.size())
+        return false;
+    const auto &keys = desc.buffers[buffer_id].rkey;
+    auto available = [&](size_t id) {
+        return id < keys.size() && id < desc.devices.size() &&
+               isRailAvailable(MakeNicPath(desc.nicPathServerName(),
+                                           desc.devices[id].name));
+    };
+    if (device_id >= 0 && available(static_cast<size_t>(device_id)))
+        return true;
+    for (size_t id = 0; id < desc.devices.size(); ++id) {
+        if (!available(id)) continue;
+        LOG_EVERY_N(WARNING, 1000)
+            << "Rail bypassed: local=" << context_.deviceName()
+            << " peer="
+            << MakeNicPath(desc.nicPathServerName(), desc.devices[id].name)
+            << " fallback_from_dev=" << device_id << " to_dev=" << id;
+        device_id = static_cast<int>(id);
+        return true;
+    }
+    return false;
+}
+
 void WorkerPool::markRailFailed(const std::string &peer_nic_path) {
     std::lock_guard<std::mutex> lock(rail_state_lock_);
     auto &state = rail_states_[peer_nic_path];
     state.error_count++;
     if (state.error_count >= kRailErrorThreshold) {
         uint64_t now = getCurrentTimeInNano();
-        state.pause_until_ns = now + kRailPauseNs;
+        const uint64_t rail_pause_ns =
+            globalConfig().rdma_rail_pause_seconds * 1000000000ull;
+        state.pause_until_ns = now + rail_pause_ns;
         LOG(WARNING) << "Rail paused: peer=" << peer_nic_path
-                     << " error_count=" << state.error_count;
+                     << " error_count=" << state.error_count
+                     << " pause_ms=" << rail_pause_ns / 1000000ull;
     }
 }
 
@@ -719,6 +756,7 @@ bool WorkerPool::isRailAvailable(const std::string &peer_nic_path) {
         // Auto-recover: pause expired
         state.error_count = 0;
         state.pause_until_ns = 0;
+        LOG(INFO) << "Rail resumed after cooldown: peer=" << peer_nic_path;
         return true;
     }
     return false;

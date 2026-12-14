@@ -346,6 +346,15 @@ void loadGlobalConfig(GlobalConfig& config) {
                             "MC_HANDSHAKE_CONNECT_TIMEOUT";
     }
 
+    if (const char* value = std::getenv("MC_RDMA_RAIL_PAUSE_SECONDS")) {
+        char* end = nullptr;
+        const long seconds = std::strtol(value, &end, 10);
+        if (*end == '\0' && seconds > 0 && seconds < 3600)
+            config.rdma_rail_pause_seconds = static_cast<uint64_t>(seconds);
+        else
+            LOG(WARNING) << "Invalid MC_RDMA_RAIL_PAUSE_SECONDS: " << value;
+    }
+
     const char* log_level = std::getenv("MC_LOG_LEVEL");
     config.trace = false;
     if (log_level) {
@@ -631,6 +640,7 @@ void dumpGlobalConfig() {
     LOG(INFO) << "parallel_reg_mr = " << config.parallel_reg_mr;
     LOG(INFO) << "ib_traffic_class = " << config.ib_traffic_class;
     LOG(INFO) << "ib_service_level = " << config.ib_service_level;
+    LOG(INFO) << "rdma_rail_pause_seconds = " << config.rdma_rail_pause_seconds;
     {
         std::ostringstream oss;
         for (size_t i = 0; i < config.mlx5_qp_udp_sports.size(); ++i) {
