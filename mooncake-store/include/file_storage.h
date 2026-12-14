@@ -192,6 +192,12 @@ class FileStorage {
         int64_t cycle_us = 0;
         int64_t cycle_us_max = 0;
     } hb_window_{};
+    // Phases of the heartbeat that is *currently* running. They cannot be added
+    // to hb_window_ yet: the cycle they belong to is only known when the next
+    // heartbeat starts (cycle = start(n) - start(n-1)). Pairing them eagerly
+    // made cycle_us and the phase sums come from different intervals, which is
+    // why `other_us_avg` could go negative in the 12-15 logs.
+    HeartbeatPhaseWindow hb_pending_{};
     // Set by ProcessPromotionTasks for [HB-SUM]; single-threaded (heartbeat).
     int64_t last_promo_pulled_{0};
     int64_t last_promo_rounds_{0};

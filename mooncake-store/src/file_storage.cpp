@@ -885,6 +885,39 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // the disk writes" apart from "because of the configured sleep".
     const auto hb_cycle_start = std::chrono::steady_clock::now();
     auto phase_mark = hb_cycle_start;
+    // The period running from the previous heartbeat's start to this one is now
+    // known, and hb_pending_ holds
+    // exactly the phases that ran inside it, so commit them together. See the
+    // hb_pending_ comment in file_storage.h.
+    if (has_last_hb_cycle_) {
+        const int64_t cycle_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                hb_cycle_start - last_hb_cycle_start_)
+                .count();
+        ++hb_window_.cycles;
+        hb_window_.cycle_us += cycle_us;
+        if (cycle_us > hb_window_.cycle_us_max) {
+            hb_window_.cycle_us_max = cycle_us;
+        }
+        hb_window_.empty_heartbeats += hb_pending_.empty_heartbeats;
+        hb_window_.hb_rpc_us += hb_pending_.hb_rpc_us;
+        if (hb_pending_.hb_rpc_us_max > hb_window_.hb_rpc_us_max) {
+            hb_window_.hb_rpc_us_max = hb_pending_.hb_rpc_us_max;
+        }
+        hb_window_.offload_us += hb_pending_.offload_us;
+        if (hb_pending_.offload_us_max > hb_window_.offload_us_max) {
+            hb_window_.offload_us_max = hb_pending_.offload_us_max;
+        }
+        hb_window_.promo_pull_us += hb_pending_.promo_pull_us;
+        if (hb_pending_.promo_pull_us_max > hb_window_.promo_pull_us_max) {
+            hb_window_.promo_pull_us_max = hb_pending_.promo_pull_us_max;
+        }
+        hb_window_.promo_pulled += hb_pending_.promo_pulled;
+        hb_window_.promo_rounds += hb_pending_.promo_rounds;
+        hb_pending_ = HeartbeatPhaseWindow{};
+    }
+    last_hb_cycle_start_ = hb_cycle_start;
+    has_last_hb_cycle_ = true;
 
     // === STEP 1: Send heartbeat and get offloading decisions ===
     {
@@ -961,7 +994,7 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         VLOG(1) << "Completed heartbeat with offloaded objects count: "
                 << offloading_objects.size();
     } else {
-        ++hb_window_.empty_heartbeats;
+        ++hb_pending_.empty_heartbeats;
     }
     {
         const auto offload_end = std::chrono::steady_clock::now();
@@ -970,13 +1003,13 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                                                                  phase_mark)
                 .count();
         phase_mark = offload_end;
-        hb_window_.hb_rpc_us += hb_rpc_us;
-        if (hb_rpc_us > hb_window_.hb_rpc_us_max) {
-            hb_window_.hb_rpc_us_max = hb_rpc_us;
+        hb_pending_.hb_rpc_us += hb_rpc_us;
+        if (hb_rpc_us > hb_pending_.hb_rpc_us_max) {
+            hb_pending_.hb_rpc_us_max = hb_rpc_us;
         }
-        hb_window_.offload_us += offload_us;
-        if (offload_us > hb_window_.offload_us_max) {
-            hb_window_.offload_us_max = offload_us;
+        hb_pending_.offload_us += offload_us;
+        if (offload_us > hb_pending_.offload_us_max) {
+            hb_pending_.offload_us_max = offload_us;
         }
     }
 
@@ -991,12 +1024,12 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
             std::chrono::duration_cast<std::chrono::microseconds>(promo_end -
                                                                  phase_mark)
                 .count();
-        hb_window_.promo_pull_us += promo_pull_us;
-        if (promo_pull_us > hb_window_.promo_pull_us_max) {
-            hb_window_.promo_pull_us_max = promo_pull_us;
+        hb_pending_.promo_pull_us += promo_pull_us;
+        if (promo_pull_us > hb_pending_.promo_pull_us_max) {
+            hb_pending_.promo_pull_us_max = promo_pull_us;
         }
-        hb_window_.promo_pulled += last_promo_pulled_;
-        hb_window_.promo_rounds += last_promo_rounds_;
+        hb_pending_.promo_pulled += last_promo_pulled_;
+        hb_pending_.promo_rounds += last_promo_rounds_;
         phase_mark = promo_end;
     }
 
@@ -1009,20 +1042,10 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     (void)phase_mark;
     {
         const auto hb_cycle_end = std::chrono::steady_clock::now();
-        int64_t cycle_us = 0;
-        if (has_last_hb_cycle_) {
-            cycle_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                           hb_cycle_start - last_hb_cycle_start_)
-                           .count();
-            ++hb_window_.cycles;
-            hb_window_.cycle_us += cycle_us;
-            if (cycle_us > hb_window_.cycle_us_max) {
-                hb_window_.cycle_us_max = cycle_us;
-            }
-        }
-        last_hb_cycle_start_ = hb_cycle_start;
-        has_last_hb_cycle_ = true;
-
+        // Note: the cycle length and this heartbeat's phases are committed at
+        // the *start* of the next heartbeat (see hb_pending_), because only then
+        // is the period they belong to known. Here we only decide whether to
+        // emit the accumulated window.
         const int64_t now_ms =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 hb_cycle_end.time_since_epoch())
@@ -1046,8 +1069,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                       << " promo_pulled=" << w.promo_pulled
                       << " promo_rounds=" << w.promo_rounds
                       << " other_us_avg="
-                      << ((w.cycle_us - w.hb_rpc_us - w.offload_us -
-                           w.promo_pull_us) /
+                      << (std::max<int64_t>(
+                              0, w.cycle_us - w.hb_rpc_us - w.offload_us -
+                                     w.promo_pull_us) /
                           n)
                       << " hb_interval_s="
                       << config_.heartbeat_interval_seconds;
