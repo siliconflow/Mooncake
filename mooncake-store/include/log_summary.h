@@ -39,6 +39,9 @@ struct LogSummaryStats {
     std::atomic<int64_t> offload_queued{0};
     std::atomic<int64_t> offload_push_skip{0};
     std::atomic<int64_t> offload_force_drop{0};
+    // Offload tasks reaped by DiscardExpiredProcessingReplicas. Counted here
+    // instead of logging one WARNING per key.
+    std::atomic<int64_t> offload_expired{0};
 
     // ---- SSD read window (client side, fed by BucketStorageBackend::BatchLoad)
     // ----
@@ -58,6 +61,30 @@ struct LogSummaryStats {
     std::atomic<int64_t> ssd_evict_us{0};
     std::atomic<int64_t> ssd_total_size{0};
     std::atomic<int64_t> ssd_quota{0};
+
+    // ---- promotion window (master side, fed at the admission / completion /
+    // expiry call sites) ----
+    // MasterMetricManager already keeps the lifetime totals, but what an
+    // operator needs to answer "is promotion keeping up?" is the per-window
+    // breakdown *plus which gate rejected them*, so it is counted here as a
+    // read-and-reset window.
+    std::atomic<int64_t> promo_admitted{0};
+    std::atomic<int64_t> promo_completed{0};
+    std::atomic<int64_t> promo_failed{0};
+    std::atomic<int64_t> promo_rejected_freq{0};
+    std::atomic<int64_t> promo_rejected_wm{0};
+    std::atomic<int64_t> promo_rejected_cap{0};
+    std::atomic<int64_t> promo_expired{0};
+    std::atomic<int64_t> promo_bytes{0};
+
+    // ---- put window (master side, fed by PutStart) ----
+    // put_items    : keys requested by clients
+    // put_replicas : MEMORY replicas actually allocated for them
+    //                (put_replicas / put_items = the effective replica_num)
+    // promo_alloc  : replicas allocated for promotions (same allocator path)
+    std::atomic<int64_t> put_items{0};
+    std::atomic<int64_t> put_replicas{0};
+    std::atomic<int64_t> promo_alloc{0};
 
     static LogSummaryStats& Instance() {
         static LogSummaryStats instance;
@@ -151,6 +178,7 @@ struct LogSummaryStats {
         int64_t queued = 0;
         int64_t push_skip = 0;
         int64_t force_drop = 0;
+        int64_t offload_expired = 0;
     };
 
     EvictWindow TakeEvictWindow() {
@@ -164,6 +192,8 @@ struct LogSummaryStats {
             offload_push_skip.exchange(0, std::memory_order_relaxed);
         window.force_drop =
             offload_force_drop.exchange(0, std::memory_order_relaxed);
+        window.offload_expired =
+            offload_expired.exchange(0, std::memory_order_relaxed);
         return window;
     }
 
@@ -245,6 +275,91 @@ struct LogSummaryStats {
         window.evict_us = ssd_evict_us.exchange(0, std::memory_order_relaxed);
         window.total_size = ssd_total_size.load(std::memory_order_relaxed);
         window.quota = ssd_quota.load(std::memory_order_relaxed);
+        return window;
+    }
+
+    // ---- promotion ----
+    struct PromoWindow {
+        int64_t admitted = 0;
+        int64_t completed = 0;
+        int64_t failed = 0;
+        int64_t rejected_freq = 0;
+        int64_t rejected_wm = 0;
+        int64_t rejected_cap = 0;
+        int64_t expired = 0;
+        int64_t bytes = 0;
+    };
+
+    void RecordPromotionAdmitted() {
+        promo_admitted.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void RecordPromotionCompleted(int64_t bytes) {
+        promo_completed.fetch_add(1, std::memory_order_relaxed);
+        if (bytes > 0) promo_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+
+    void RecordPromotionFailed() {
+        promo_failed.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    /** @param gate 0 = frequency sketch, 1 = DRAM watermark, 2 = queue cap */
+    void RecordPromotionRejected(int gate) {
+        if (gate == 0) {
+            promo_rejected_freq.fetch_add(1, std::memory_order_relaxed);
+        } else if (gate == 1) {
+            promo_rejected_wm.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            promo_rejected_cap.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void RecordOffloadTaskExpired() {
+        offload_expired.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void RecordPromotionExpired() {
+        promo_expired.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void RecordPromotionAllocAttempt() {
+        promo_alloc.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    PromoWindow TakePromotionWindow() {
+        PromoWindow window;
+        window.admitted = promo_admitted.exchange(0, std::memory_order_relaxed);
+        window.completed =
+            promo_completed.exchange(0, std::memory_order_relaxed);
+        window.failed = promo_failed.exchange(0, std::memory_order_relaxed);
+        window.rejected_freq =
+            promo_rejected_freq.exchange(0, std::memory_order_relaxed);
+        window.rejected_wm =
+            promo_rejected_wm.exchange(0, std::memory_order_relaxed);
+        window.rejected_cap =
+            promo_rejected_cap.exchange(0, std::memory_order_relaxed);
+        window.expired = promo_expired.exchange(0, std::memory_order_relaxed);
+        window.bytes = promo_bytes.exchange(0, std::memory_order_relaxed);
+        return window;
+    }
+
+    // ---- put ----
+    struct PutWindow {
+        int64_t items = 0;
+        int64_t replicas = 0;
+        int64_t promo_alloc = 0;
+    };
+
+    void RecordPutStart(int64_t items, int64_t replicas) {
+        put_items.fetch_add(items, std::memory_order_relaxed);
+        put_replicas.fetch_add(replicas, std::memory_order_relaxed);
+    }
+
+    PutWindow TakePutWindow() {
+        PutWindow window;
+        window.items = put_items.exchange(0, std::memory_order_relaxed);
+        window.replicas = put_replicas.exchange(0, std::memory_order_relaxed);
+        window.promo_alloc = promo_alloc.exchange(0, std::memory_order_relaxed);
         return window;
     }
 };

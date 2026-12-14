@@ -170,7 +170,37 @@ class FileStorage {
     // (write time / (write time + heartbeat sleep)) can be reported. Only ever
     // touched by the heartbeat thread.
     std::chrono::steady_clock::time_point last_offload_tick_end_{};
+    std::chrono::steady_clock::time_point last_offload_tick_start_{};
     bool has_last_offload_tick_{false};
+
+    // [HB-SUM] aggregates: one heartbeat loop iteration = OffloadObjectHeartbeat
+    // RPC + the offload write phase + the promotion pull + the fixed sleep.
+    // Without these phase timings the idle part of the loop cannot be attributed
+    // (round-2 logs showed ~6.5s of unexplained gap between offload ticks).
+    // Only ever touched by the heartbeat thread; emitted from that thread.
+    struct HeartbeatPhaseWindow {
+        int64_t cycles = 0;
+        int64_t empty_heartbeats = 0;  // heartbeats that carried no offload work
+        int64_t hb_rpc_us = 0;
+        int64_t hb_rpc_us_max = 0;
+        int64_t offload_us = 0;
+        int64_t offload_us_max = 0;
+        int64_t promo_pull_us = 0;
+        int64_t promo_pull_us_max = 0;
+        int64_t promo_pulled = 0;
+        int64_t promo_rounds = 0;
+        int64_t cycle_us = 0;
+        int64_t cycle_us_max = 0;
+    } hb_window_{};
+    // Set by ProcessPromotionTasks for [HB-SUM]; single-threaded (heartbeat).
+    int64_t last_promo_pulled_{0};
+    int64_t last_promo_rounds_{0};
+
+    std::chrono::steady_clock::time_point last_hb_cycle_start_{};
+    bool has_last_hb_cycle_{false};
+    std::atomic<int64_t> last_hb_summary_ms_{0};
+    static constexpr int64_t kHbSummaryIntervalMs = 5000;
+
     // [READ-SUM] emit gate (see FileStorage::Heartbeat).
     std::atomic<int64_t> last_read_summary_ms_{0};
     static constexpr int64_t kReadSummaryIntervalMs = 5000;

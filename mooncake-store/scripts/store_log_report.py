@@ -25,7 +25,9 @@ import re
 import sys
 from collections import defaultdict
 
-TS_RE = re.compile(r"^[IWEF](\d{4}) (\d\d):(\d\d):(\d\d)\.(\d+)")
+# glog prefixes lines with a level letter followed by MMDD, then HH:MM:SS.micro:
+#   I1213 13:50:03.297017    12 master_service.cpp:5655] [EVICT-GATE] ...
+TS_RE = re.compile(r"^[IWEF](\d\d)(\d\d) (\d\d):(\d\d):(\d\d)\.(\d+)")
 KV_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=([^\s,]+)")
 TAG_RE = re.compile(r"\[([A-Z][A-Z0-9-]*)\]")
 
@@ -34,12 +36,12 @@ def parse_ts(line):
     m = TS_RE.match(line)
     if not m:
         return None
-    month, day, hh, mm, ss, micro = m.groups()
+    _, _, hh, mm, ss, micro = m.groups()
     return f"{hh}:{mm}:{ss}.{micro[:3]}"
 
 
 def kv(line):
-    return {k: v for k, v in KV_RE.findall(line)}
+    return dict(KV_RE.findall(line))
 
 
 def tag(line):
@@ -52,23 +54,23 @@ def collect(paths):
     buckets = defaultdict(list)
     for path in paths:
         try:
-            fh = open(path, "r", errors="replace")
+            with open(path, errors="replace") as fh:
+                for line in fh:
+                    t = tag(line)
+                    if t is None:
+                        continue
+                    # Only the summary families we know about.
+                    if not t.startswith(("EVICT", "ALLOC", "OFFLOAD", "SSD",
+                                         "READ", "SLOW", "PROMO", "PUT",
+                                         "HB")):
+                        continue
+                    ts = parse_ts(line)
+                    if ts is None:
+                        continue
+                    buckets[t].append((ts, kv(line), line.rstrip()))
         except OSError as exc:
             print(f"!! cannot open {path}: {exc}", file=sys.stderr)
             continue
-        with fh:
-            for line in fh:
-                t = tag(line)
-                if t is None:
-                    continue
-                # Only the summary families we know about.
-                if not t.startswith(("EVICT", "ALLOC", "OFFLOAD", "SSD",
-                                     "READ", "SLOW")):
-                    continue
-                ts = parse_ts(line)
-                if ts is None:
-                    continue
-                buckets[t].append((ts, kv(line), line.rstrip()))
     return buckets
 
 
@@ -141,10 +143,11 @@ def main():
     for ts, f, _ in data.get("EVICT-SUM", []):
         rows.append([ts, f.get("cycles"), f.get("evicted"), f.get("freed"),
                      f.get("offload_queued"), f.get("push_skip"),
-                     f.get("force_drop")])
+                     f.get("force_drop"), f.get("offload_expired")])
     table("EVICT-SUM (5s eviction window)", ["ts", "cycles", "evicted", "freed",
                                              "offload_q", "push_skip",
-                                             "force_drop"], rows, args.limit)
+                                             "force_drop", "offload_exp"],
+          rows, args.limit)
 
     rows = []
     for ts, f, _ in data.get("EVICT-RESULT", []):
@@ -159,46 +162,88 @@ def main():
     # 3. backlog
     rows = []
     for ts, f, _ in data.get("OFFLOAD-Q", []):
-        rows.append([ts, f.get("clients"), f.get("depth"), f.get("depth_max"),
-                     f.get("pinned"), f.get("pinned_max"),
-                     f.get("promo_depth"),
+        rows.append([ts, f.get("clients"), f.get("pending_hb"),
+                     f.get("pending_hb_max"), f.get("pinned"),
+                     f.get("pinned_max"), f.get("promo_depth"),
+                     f.get("promo_depth_max"),
                      f.get("offload_disabled_clients")])
-    table("OFFLOAD-Q (offload backlog / pinned DRAM)", ["ts", "clients",
-                                                        "depth", "depth_max",
-                                                        "pinned", "pinned_max",
-                                                        "promo_depth",
-                                                        "disabled"], rows,
+    table("OFFLOAD-Q (pending since last heartbeat / pinned DRAM)", ["ts",
+                                                                    "clients",
+                                                                    "pending",
+                                                                    "pend_max",
+                                                                    "pinned",
+                                                                    "pin_max",
+                                                                    "promo",
+                                                                    "promo_max",
+                                                                    "disabled"],
+          rows, args.limit)
+
+    # promotion admission gates, per window (the "is promotion keeping up" line)
+    rows = []
+    for ts, f, _ in data.get("PROMO-SUM", []):
+        rows.append([ts, f.get("admitted"), f.get("completed"),
+                     f.get("failed"), f.get("expired"), f.get("rej_freq"),
+                     f.get("rej_wm"), f.get("rej_cap"), f.get("in_flight"),
+                     f.get("bytes")])
+    table("PROMO-SUM (5s promotion window)",
+          ["ts", "admitted", "completed", "failed", "expired", "rej_freq",
+           "rej_wm", "rej_cap", "in_flight", "bytes"], rows, args.limit)
+
+    rows = []
+    for ts, f, _ in data.get("PUT-SUM", []):
+        rows.append([ts, f.get("items"), f.get("replicas"),
+                     f.get("replica_avg"), f.get("promo_alloc")])
+    table("PUT-SUM (5s put window; replica_avg = effective replica_num)",
+          ["ts", "items", "replicas", "replica_avg", "promo_alloc"], rows,
+          args.limit)
+
+    rows = []
+    for ts, f, _ in data.get("HB-SUM", []):
+        rows.append([ts, f.get("n"), f.get("empty"), f.get("cycle_us_avg"),
+                     f.get("cycle_us_max"), f.get("rpc_us_avg"),
+                     f.get("offload_us_avg"), f.get("promo_us_avg"),
+                     f.get("promo_pulled"), f.get("other_us_avg")])
+    table("HB-SUM (5s heartbeat loop phases)", ["ts", "n", "empty",
+                                                "cycle_avg", "cycle_max",
+                                                "rpc_avg", "offload_avg",
+                                                "promo_avg", "pulled",
+                                                "other_avg"], rows,
           args.limit)
 
     # 4. offload tick
     rows = []
     for ts, f, _ in data.get("OFFLOAD-TICK", []):
         rows.append([ts, f.get("keys"), f.get("buckets"), f.get("bytes"),
-                     f.get("write_us"), f.get("notify_us"), f.get("period_ms"),
-                     f.get("duty"), f.get("hb_interval_s")])
-    table("OFFLOAD-TICK (per heartbeat tick)", ["ts", "keys", "buckets",
-                                                "bytes", "write_us",
-                                                "notify_us", "period_ms",
-                                                "duty", "hb_s"], rows,
+                     f.get("write_us"), f.get("bucket_work_us"),
+                     f.get("para"), f.get("period_us"), f.get("duty"),
+                     f.get("hb_interval_s")])
+    table("OFFLOAD-TICK (per offload-bearing tick)", ["ts", "keys", "buckets",
+                                                      "bytes", "write_us",
+                                                      "work_us", "para",
+                                                      "period_us", "duty",
+                                                      "hb_s"], rows,
           args.limit)
 
     rows = []
     for ts, f, _ in data.get("SSD-EVICT", []):
-        rows.append([ts, f.get("triggered"), f.get("prepared_buckets"),
+        rows.append([ts, f.get("evict_checks"), f.get("prepared_buckets"),
                      f.get("prepared_keys"), f.get("deleted_buckets"),
                      f.get("evict_us"), f.get("ssd_used"),
-                     f.get("ssd_quota")])
-    table("SSD-EVICT (per tick)", ["ts", "triggered", "prep_buckets",
+                     f.get("ssd_quota"), f.get("ssd_free")])
+    table("SSD-EVICT (per tick)", ["ts", "checks", "prep_buckets",
                                    "prep_keys", "deleted", "evict_us",
-                                   "ssd_used", "ssd_quota"], rows, args.limit)
+                                   "ssd_used", "ssd_quota", "ssd_free"], rows,
+          args.limit)
 
     rows = []
     for ts, f, _ in data.get("READ-SUM", []):
-        rows.append([ts, f.get("calls"), f.get("keys"), f.get("buckets"),
-                     f.get("bytes"), f.get("single_key_bucket_ratio"),
-                     f.get("read_us_max"), f.get("agg_thr_mb_s")])
-    table("READ-SUM (5s reads)", ["ts", "calls", "keys", "buckets", "bytes",
-                                  "1key_ratio", "us_max", "agg_mb_s"], rows,
+        rows.append([ts, f.get("window_ms"), f.get("calls"), f.get("keys"),
+                     f.get("buckets"), f.get("bytes"),
+                     f.get("single_key_bucket_ratio"), f.get("read_us_max"),
+                     f.get("agg_thr_mb_s")])
+    table("READ-SUM (windowed reads)", ["ts", "window_ms", "calls", "keys",
+                                        "buckets", "bytes", "1key_ratio",
+                                        "us_max", "agg_mb_s"], rows,
           args.limit)
 
     # 5. slow RPCs

@@ -2912,6 +2912,11 @@ auto MasterService::AllocateAndInsertMetadata(
     RegisterGroupMember(tenant_state, tenant_id, key, group_id);
     tenant_state.processing_keys.insert(key);
 
+    // [PUT-SUM] input: one item accepted, and how many MEMORY replicas it
+    // really got. put_replicas / put_items is the effective replica_num, which
+    // is what makes the DRAM turnover (bytes/s) 2~3x the injected data rate.
+    LogSummaryStats::Instance().RecordPutStart(
+        1, static_cast<int64_t>(allocated_memory_replicas));
     return replica_list;
 }
 
@@ -5200,6 +5205,8 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     const uint8_t freq = promotion_sketch_->increment(admission_key);
     if (freq < promotion_admission_threshold_) {
         MasterMetricManager::instance().inc_promotion_rejected_frequency();
+        MasterMetricManager::instance().inc_promotion_rejected_frequency();
+        LogSummaryStats::Instance().RecordPromotionRejected(0);
         return;
     }
 
@@ -5210,6 +5217,8 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
         MasterMetricManager::instance().get_global_mem_used_ratio();
     if (used_ratio >= eviction_high_watermark_ratio_) {
         MasterMetricManager::instance().inc_promotion_rejected_watermark();
+        MasterMetricManager::instance().inc_promotion_rejected_watermark();
+        LogSummaryStats::Instance().RecordPromotionRejected(1);
         return;
     }
 
@@ -5242,6 +5251,8 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     if (promotion_in_flight_.load(std::memory_order_relaxed) >=
         promotion_queue_limit_) {
         MasterMetricManager::instance().inc_promotion_rejected_cap();
+        MasterMetricManager::instance().inc_promotion_rejected_cap();
+        LogSummaryStats::Instance().RecordPromotionRejected(2);
         return;
     }
 
@@ -5285,6 +5296,8 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
     MasterMetricManager::instance().inc_promotion_admitted();
+    MasterMetricManager::instance().inc_promotion_admitted();
+    LogSummaryStats::Instance().RecordPromotionAdmitted();
     VLOG(1) << "promotion_queued key=" << key << " size=" << object_size;
 }
 
@@ -5399,6 +5412,10 @@ auto MasterService::PromotionAllocStart(
             return tl::make_unexpected(allocation_result.error());
         }
         staged_replicas = std::move(allocation_result.value());
+        // [PUT-SUM] promo_alloc: one MEMORY replica allocated by the promotion
+        // path. Kept next to the put counters so the allocator's total input
+        // (put_replicas + promo_alloc) can be reconciled with [ALLOC-SUM] ok=.
+        LogSummaryStats::Instance().RecordPromotionAllocAttempt();
     }
     if (staged_replicas.empty()) {
         abort_reserved_quota();
@@ -5504,8 +5521,11 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         MasterMetricManager::instance().inc_promotion_completed();
         MasterMetricManager::instance().inc_promotion_completed_bytes(
             static_cast<int64_t>(completed_bytes));
+        LogSummaryStats::Instance().RecordPromotionCompleted(
+            static_cast<int64_t>(completed_bytes));
     } else {
         MasterMetricManager::instance().inc_promotion_cancelled();
+        LogSummaryStats::Instance().RecordPromotionFailed();
     }
 
     // Erase the per-client promotion_objects entry (best-effort; the
@@ -5576,6 +5596,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
     MasterMetricManager::instance().dec_promotion_in_flight();
     MasterMetricManager::instance().inc_promotion_failed();
+    LogSummaryStats::Instance().RecordPromotionFailed();
 
     // Clear the holder's per-client promotion_objects entry. Same
     // best-effort cleanup pattern as NotifyPromotionSuccess — the
@@ -5682,7 +5703,11 @@ void MasterService::MaybeEmitPeriodicLogSummaries() {
                           ? byte_size_to_string(alloc_window.largest_min)
                           : std::string("n/a"))
                   << " largest_max="
-                  << byte_size_to_string(alloc_window.largest_max);
+                  << byte_size_to_string(alloc_window.largest_max)
+                  << " bytes_avg="
+                  << (alloc_window.ok > 0
+                          ? alloc_window.ok_bytes / alloc_window.ok
+                          : 0);
     }
 
     const auto evict_window = LogSummaryStats::Instance().TakeEvictWindow();
@@ -5692,7 +5717,8 @@ void MasterService::MaybeEmitPeriodicLogSummaries() {
                   << " freed=" << byte_size_to_string(evict_window.freed_bytes)
                   << " offload_queued=" << evict_window.queued
                   << " push_skip=" << evict_window.push_skip
-                  << " force_drop=" << evict_window.force_drop;
+                  << " force_drop=" << evict_window.force_drop
+                  << " offload_expired=" << evict_window.offload_expired;
     }
 
     // Offload backlog: keys already queued for offload (hence pinned, hence not
@@ -5702,6 +5728,7 @@ void MasterService::MaybeEmitPeriodicLogSummaries() {
     int64_t depth = 0;
     int64_t depth_max = 0;
     int64_t promo_depth = 0;
+    int64_t promo_depth_max = 0;
     int64_t disabled_clients = 0;
     int64_t pinned_bytes = 0;
     int64_t pinned_bytes_max = 0;
@@ -5731,8 +5758,12 @@ void MasterService::MaybeEmitPeriodicLogSummaries() {
                         client_bytes += task.size;
                     }
                 }
-                promo_depth +=
+                const int64_t client_promo_depth =
                     static_cast<int64_t>(segment->promotion_objects.size());
+                promo_depth += client_promo_depth;
+                if (client_promo_depth > promo_depth_max) {
+                    promo_depth_max = client_promo_depth;
+                }
             }
             depth += client_depth;
             pinned_bytes += client_bytes;
@@ -5744,12 +5775,56 @@ void MasterService::MaybeEmitPeriodicLogSummaries() {
             }
         }
     }
-    LOG(INFO) << "[OFFLOAD-Q] clients=" << clients << " depth=" << depth
-              << " depth_max=" << depth_max
+    // NOTE: this map is drained wholesale by OffloadObjectHeartbeat, so
+    // `pending_hb` is NOT a backlog depth - it is "keys queued since that
+    // client's last heartbeat". A value of 0 therefore does not mean the
+    // backlog drained; it means a heartbeat just happened. `pinned` (bytes held
+    // by those not-yet-confirmed keys) is the number that matters.
+    LOG(INFO) << "[OFFLOAD-Q] clients=" << clients
+              << " pending_hb=" << depth << " pending_hb_max=" << depth_max
               << " pinned=" << byte_size_to_string(pinned_bytes)
               << " pinned_max=" << byte_size_to_string(pinned_bytes_max)
               << " promo_depth=" << promo_depth
+              << " promo_depth_max=" << promo_depth_max
               << " offload_disabled_clients=" << disabled_clients;
+
+    // Promotion window: the admission gates, per window. This is the line that
+    // answers "is promotion keeping up, and which gate is the limiter".
+    const auto promo_window = LogSummaryStats::Instance().TakePromotionWindow();
+    {
+        const int64_t in_flight = static_cast<int64_t>(
+            MasterMetricManager::instance().get_promotion_in_flight());
+        if (promo_window.admitted + promo_window.completed +
+                promo_window.failed + promo_window.expired +
+                promo_window.rejected_freq + promo_window.rejected_wm +
+                promo_window.rejected_cap >
+            0) {
+            LOG(INFO) << "[PROMO-SUM] admitted=" << promo_window.admitted
+                      << " completed=" << promo_window.completed
+                      << " failed=" << promo_window.failed
+                      << " expired=" << promo_window.expired
+                      << " rej_freq=" << promo_window.rejected_freq
+                      << " rej_wm=" << promo_window.rejected_wm
+                      << " rej_cap=" << promo_window.rejected_cap
+                      << " in_flight=" << in_flight
+                      << " bytes="
+                      << byte_size_to_string(promo_window.bytes)
+                      << " pending_hb=" << promo_depth;
+        }
+    }
+
+    // Put window: how many replicas each accepted key really got. The ratio
+    // replicas/items is the effective replica_num, i.e. the reason DRAM
+    // turnover is a multiple of the injected data rate.
+    const auto put_window = LogSummaryStats::Instance().TakePutWindow();
+    if (put_window.items > 0) {
+        LOG(INFO) << "[PUT-SUM] items=" << put_window.items
+                  << " replicas=" << put_window.replicas
+                  << " replica_avg="
+                  << static_cast<double>(put_window.replicas) /
+                         static_cast<double>(put_window.items)
+                  << " promo_alloc=" << put_window.promo_alloc;
+    }
 }
 
 void MasterService::EvictionThreadFunc() {
@@ -5930,8 +6005,12 @@ void MasterService::DiscardExpiredProcessingReplicas(
                     source->dec_refcnt();
                 }
             }
-            LOG(WARNING) << "Offloading task expired for key: "
-                         << task_it->first << " tenant=" << tenant_it->first;
+            // Per-key lines here used to flood the master log (thousands of
+            // lines in a few seconds after a restart); the count is reported as
+            // offload_expired= in [EVICT-SUM] instead.
+            LogSummaryStats::Instance().RecordOffloadTaskExpired();
+            VLOG(2) << "Offloading task expired for key: " << task_it->first
+                    << " tenant=" << tenant_it->first;
             task_it = tenant_state.offloading_tasks.erase(task_it);
         }
 
@@ -5962,12 +6041,15 @@ void MasterService::DiscardExpiredProcessingReplicas(
             AbortTenantQuota(tenant_it->first,
                              task_it->second.reserved_quota_charge_bytes);
             task_it->second.reserved_quota_charge_bytes = 0;
-            LOG(WARNING) << "Promotion task expired for key: "
-                         << task_it->first;
+            // Same reason as above: counted, not printed per key. Reported as
+            // expired= in [PROMO-SUM].
+            VLOG(2) << "Promotion task expired for key: " << task_it->first;
             task_it = tenant_state.promotion_tasks.erase(task_it);
             promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
             MasterMetricManager::instance().dec_promotion_in_flight();
             MasterMetricManager::instance().inc_promotion_expired();
+            MasterMetricManager::instance().inc_promotion_expired();
+            LogSummaryStats::Instance().RecordPromotionExpired();
         }
 
         if (tenant_state.Empty()) {

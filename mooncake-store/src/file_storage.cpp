@@ -737,18 +737,35 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                                                                   tick_start)
                 .count();
 
-        int64_t period_ms = 0;
+        // Timing semantics (round 2 got this wrong, keep it documented):
+        //   period_us : tick_start(n) - tick_start(n-1)  -> the real cadence of
+        //               offload-bearing ticks (NOT the heartbeat period: a
+        //               heartbeat that carried no offload work logs nothing)
+        //   idle_us   : tick_start(n) - write_end(n-1)   -> the gap between the
+        //               end of the previous write phase and this tick
+        //   duty      : busy_us / period_us  -> fraction of the cycle spent
+        //               grouping+querying+writing
+        //   para      : bucket_work_us / write_us -> effective write-thread
+        //               parallelism (≈ write_threads when the pool is saturated)
+        int64_t period_us = 0;
+        int64_t idle_us = 0;
         double duty = 0.0;
         if (has_last_offload_tick_) {
-            period_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            tick_start - last_offload_tick_end_)
+            period_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            tick_start - last_offload_tick_start_)
                             .count();
-            if (period_ms > 0) {
+            idle_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                          tick_start - last_offload_tick_end_)
+                          .count();
+            if (period_us > 0) {
                 duty = static_cast<double>(total_us) /
-                       (static_cast<double>(period_ms) * 1000.0);
+                       static_cast<double>(period_us);
                 if (duty > 1.0) duty = 1.0;
             }
         }
+        const int64_t bucket_work_us =
+            offload_us_sum.load(std::memory_order_relaxed);
+        last_offload_tick_start_ = tick_start;
         last_offload_tick_end_ = write_end;
         has_last_offload_tick_ = true;
 
@@ -760,16 +777,21 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                   << " query_us="
                   << query_us_sum.load(std::memory_order_relaxed)
                   << " write_us=" << write_us
-                  << " notify_us=" << offload_us_sum.load(
-                                             std::memory_order_relaxed)
+                  << " bucket_work_us=" << bucket_work_us
+                  << " para="
+                  << (write_us > 0
+                          ? static_cast<double>(bucket_work_us) /
+                                static_cast<double>(write_us)
+                          : 0.0)
                   << " failed=" << failed_tasks.size()
-                  << " period_ms=" << period_ms << " duty=" << duty
+                  << " period_us=" << period_us << " idle_us=" << idle_us
+                  << " duty=" << duty
                   << " hb_interval_s="
                   << config_.heartbeat_interval_seconds;
 
         const auto ssd_evict =
             LogSummaryStats::Instance().TakeSsdEvictWindow();
-        LOG(INFO) << "[SSD-EVICT] triggered=" << ssd_evict.triggered
+        LOG(INFO) << "[SSD-EVICT] evict_checks=" << ssd_evict.triggered
                   << " prepared_buckets=" << ssd_evict.prepared_buckets
                   << " prepared_keys=" << ssd_evict.prepared_keys
                   << " deleted_buckets=" << ssd_evict.deleted_buckets
@@ -779,7 +801,13 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                          static_cast<uint64_t>(ssd_evict.total_size))
                   << " ssd_quota="
                   << byte_size_to_string(
-                         static_cast<uint64_t>(ssd_evict.quota));
+                         static_cast<uint64_t>(ssd_evict.quota))
+                  << " ssd_free="
+                  << byte_size_to_string(
+                         static_cast<uint64_t>(
+                             ssd_evict.quota > ssd_evict.total_size
+                                 ? ssd_evict.quota - ssd_evict.total_size
+                                 : 0));
     }
     // ------------------------------------------------------------------------
 
@@ -851,6 +879,13 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     std::vector<OffloadTaskItem>
         offloading_objects;  // Objects selected for offloading
 
+    // [HB-SUM] phase timing. The heartbeat loop is: this function + a fixed
+    // sleep(heartbeat_interval_seconds). Measuring each phase here is the only
+    // way to tell "the loop is slow because of the RPC" apart from "because of
+    // the disk writes" apart from "because of the configured sleep".
+    const auto hb_cycle_start = std::chrono::steady_clock::now();
+    auto phase_mark = hb_cycle_start;
+
     // === STEP 1: Send heartbeat and get offloading decisions ===
     {
         MutexLocker locker(&offloading_mutex_);
@@ -906,6 +941,13 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
         }
     }
 
+    const auto hb_rpc_end = std::chrono::steady_clock::now();
+    const int64_t hb_rpc_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(hb_rpc_end -
+                                                             phase_mark)
+            .count();
+    phase_mark = hb_rpc_end;
+
     if (!offloading_objects.empty()) {
         // === STEP 2: Persist offloaded objects (trigger actual data
         // migration) ===
@@ -918,6 +960,24 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
 
         VLOG(1) << "Completed heartbeat with offloaded objects count: "
                 << offloading_objects.size();
+    } else {
+        ++hb_window_.empty_heartbeats;
+    }
+    {
+        const auto offload_end = std::chrono::steady_clock::now();
+        const int64_t offload_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(offload_end -
+                                                                 phase_mark)
+                .count();
+        phase_mark = offload_end;
+        hb_window_.hb_rpc_us += hb_rpc_us;
+        if (hb_rpc_us > hb_window_.hb_rpc_us_max) {
+            hb_window_.hb_rpc_us_max = hb_rpc_us;
+        }
+        hb_window_.offload_us += offload_us;
+        if (offload_us > hb_window_.offload_us_max) {
+            hb_window_.offload_us_max = offload_us;
+        }
     }
 
     // Pull any pending L2->L1 promotion work for this client. Execution is
@@ -925,6 +985,75 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
     // Always called, even when offloading_objects is empty, so promotion
     // backlog can drain independently of the offload path.
     (void)ProcessPromotionTasks();
+    const auto promo_end = std::chrono::steady_clock::now();
+    {
+        const int64_t promo_pull_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(promo_end -
+                                                                 phase_mark)
+                .count();
+        hb_window_.promo_pull_us += promo_pull_us;
+        if (promo_pull_us > hb_window_.promo_pull_us_max) {
+            hb_window_.promo_pull_us_max = promo_pull_us;
+        }
+        hb_window_.promo_pulled += last_promo_pulled_;
+        hb_window_.promo_rounds += last_promo_rounds_;
+        phase_mark = promo_end;
+    }
+
+    // [HB-SUM]: one line per ~5s describing the heartbeat loop itself, so the
+    // idle part of the cycle can be attributed. `cycle_us` is measured
+    // start-to-start across iterations, so it *includes* the fixed
+    // sleep(heartbeat_interval_seconds) that sits in the thread loop; and
+    // `other_us` is the part not covered by rpc/offload/promo, i.e. that sleep
+    // plus [READ-SUM] emission and any early-return path.
+    (void)phase_mark;
+    {
+        const auto hb_cycle_end = std::chrono::steady_clock::now();
+        int64_t cycle_us = 0;
+        if (has_last_hb_cycle_) {
+            cycle_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                           hb_cycle_start - last_hb_cycle_start_)
+                           .count();
+            ++hb_window_.cycles;
+            hb_window_.cycle_us += cycle_us;
+            if (cycle_us > hb_window_.cycle_us_max) {
+                hb_window_.cycle_us_max = cycle_us;
+            }
+        }
+        last_hb_cycle_start_ = hb_cycle_start;
+        has_last_hb_cycle_ = true;
+
+        const int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                hb_cycle_end.time_since_epoch())
+                .count();
+        int64_t last_ms = last_hb_summary_ms_.load(std::memory_order_relaxed);
+        if (now_ms - last_ms >= kHbSummaryIntervalMs &&
+            last_hb_summary_ms_.compare_exchange_strong(
+                last_ms, now_ms, std::memory_order_relaxed)) {
+            const auto& w = hb_window_;
+            const int64_t n = w.cycles > 0 ? w.cycles : 1;
+            LOG(INFO) << "[HB-SUM] n=" << w.cycles
+                      << " empty=" << w.empty_heartbeats
+                      << " cycle_us_avg=" << (w.cycle_us / n)
+                      << " cycle_us_max=" << w.cycle_us_max
+                      << " rpc_us_avg=" << (w.hb_rpc_us / n)
+                      << " rpc_us_max=" << w.hb_rpc_us_max
+                      << " offload_us_avg=" << (w.offload_us / n)
+                      << " offload_us_max=" << w.offload_us_max
+                      << " promo_us_avg=" << (w.promo_pull_us / n)
+                      << " promo_us_max=" << w.promo_pull_us_max
+                      << " promo_pulled=" << w.promo_pulled
+                      << " promo_rounds=" << w.promo_rounds
+                      << " other_us_avg="
+                      << ((w.cycle_us - w.hb_rpc_us - w.offload_us -
+                           w.promo_pull_us) /
+                          n)
+                      << " hb_interval_s="
+                      << config_.heartbeat_interval_seconds;
+            hb_window_ = HeartbeatPhaseWindow{};
+        }
+    }
 
     // [READ-SUM]: windowed SSD read aggregate, emitted from this single thread so
     // the line order is stable. Replaces the per-bucket read logs (which used to
@@ -953,7 +1082,8 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                         ? static_cast<double>(read_window.single_key_buckets) /
                               static_cast<double>(read_window.buckets)
                         : 0.0;
-                LOG(INFO) << "[READ-SUM] calls=" << read_window.calls
+                LOG(INFO) << "[READ-SUM] window_ms=" << (now_ms - last_ms)
+                          << " calls=" << read_window.calls
                           << " keys=" << read_window.keys
                           << " buckets=" << read_window.buckets
                           << " bytes="
@@ -977,6 +1107,8 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    last_promo_pulled_ = 0;
+    last_promo_rounds_ = 0;
     std::vector<PromotionTaskItem> promotion_objects;
     auto heartbeat_result =
         client_->PromotionObjectHeartbeat(promotion_objects);
@@ -994,6 +1126,8 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
     if (promotion_objects.empty()) {
         return {};
     }
+    last_promo_pulled_ = static_cast<int64_t>(promotion_objects.size());
+    last_promo_rounds_ = 1;
 
     VLOG(1) << "ProcessPromotionTasks pulled " << promotion_objects.size()
             << " promotion candidate(s) from master";
@@ -1009,6 +1143,8 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
         for (const auto& task : promotion_objects) {
             (void)ProcessPromotionTask(task, sync_preferred_segments);
         }
+        last_promo_pulled_ = static_cast<int64_t>(promotion_objects.size());
+        last_promo_rounds_ = 1;
         return {};
     }
 
@@ -1084,6 +1220,8 @@ tl::expected<void, ErrorCode> FileStorage::ProcessPromotionTasks() {
         }
     }
 
+    last_promo_pulled_ = static_cast<int64_t>(pulled_tasks);
+    last_promo_rounds_ = static_cast<int64_t>(heartbeat_rounds);
     VLOG(1) << "ProcessPromotionTasks pulled " << pulled_tasks
             << " promotion candidate(s) from master in " << heartbeat_rounds
             << " heartbeat round(s), enqueued " << enqueued_tasks
