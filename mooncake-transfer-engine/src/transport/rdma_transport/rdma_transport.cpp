@@ -586,7 +586,12 @@ Status RdmaTransport::submitTransferTask(
             int buffer_id = -1, device_id = -1,
                 retry_cnt = request.advise_retry_cnt;
             bool found_device = false;
-            if (request_buffer_id >= 0 && request_device_id >= 0) {
+            const bool is_context_active =
+                request_device_id >= 0 &&
+                static_cast<size_t>(request_device_id) < context_list_.size() &&
+                context_list_[request_device_id] &&
+                context_list_[request_device_id]->active();
+            if (request_buffer_id >= 0 && is_context_active) {
                 found_device = true;
                 buffer_id = request_buffer_id;
                 device_id = request_device_id;
@@ -626,6 +631,12 @@ Status RdmaTransport::submitTransferTask(
                     return Status::InvalidArgument("Device " +
                                                    std::to_string(device_id) +
                                                    " is not active");
+                }
+                if (request_device_id >= 0 && !is_context_active) {
+                    LOG_EVERY_N(WARNING, 1000)
+                        << "Local NIC bypassed: inactive_dev="
+                        << request_device_id << " selected_dev=" << device_id
+                        << " (" << context->deviceName() << ")";
                 }
                 slice->rdma.source_lkey =
                     local_segment_desc->buffers[buffer_id].lkey[device_id];

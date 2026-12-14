@@ -17,6 +17,7 @@
 #include <sys/epoll.h>
 
 #include <cassert>
+#include <cerrno>
 
 #include "config.h"
 #include "memory_location.h"
@@ -263,13 +264,25 @@ int WorkerPool::submitPostSend(
     return 0;
 }
 
+void WorkerPool::failUnpostedSlices(const SliceList &slices) {
+    if (slices.empty()) return;
+    LOG_EVERY_N(WARNING, 1000)
+        << "Fast-failing " << slices.size()
+        << " unposted slices on inactive local NIC " << context_.deviceName();
+    for (auto *slice : slices) slice->markFailed();
+    processed_slice_count_ += slices.size();
+}
+
 void WorkerPool::performPostSend(int thread_id) {
     int post_tid = 0;
     int post_count = 0;
     getPostingShardAssignment(thread_id, post_tid, post_count);
 
     // Fast-fail if context is unhealthy due to catastrophic hardware failure
-    if (!contextHealthy()) {
+    if (!context_.active() || !contextHealthy()) {
+        for (auto &entry : collective_slice_queue_[thread_id])
+            failUnpostedSlices(entry.second);
+        collective_slice_queue_[thread_id].clear();
         for (int shard_id = post_tid; shard_id < kShardCount;
              shard_id += post_count) {
             if (slice_queue_count_[shard_id].load(std::memory_order_relaxed) ==
@@ -479,6 +492,7 @@ void WorkerPool::redispatch(std::vector<Transport::Slice *> &slice_list,
         segment_desc_map;
     const bool use_local_queue = workerCanPost(thread_id);
     int shared_redispatch_count = 0;
+    if (!context_.active()) return failUnpostedSlices(slice_list);
     for (auto &slice : slice_list) {
         auto target_id = slice->target_id;
         if (!segment_desc_map.count(target_id)) {
@@ -660,8 +674,8 @@ int WorkerPool::doProcessContextEvents() {
         LOG(INFO) << "Worker: Context " << context_.deviceName()
                   << " is now inactive";
     } else if (event.event_type == IBV_EVENT_PORT_ACTIVE) {
+        markContextSuccess();  // Reset failure counter before reactivating
         context_.set_active(true);
-        markContextSuccess();  // Reset failure counter on port recovery
         LOG(INFO) << "Worker: Context " << context_.deviceName()
                   << " is now active";
     }
@@ -671,6 +685,17 @@ int WorkerPool::doProcessContextEvents() {
     }
 
     return 0;
+}
+
+// EPOLLET: consume port events queued behind bursts of QP errors.
+void WorkerPool::drainContextEvents() {
+    while (workers_running_) {
+        errno = 0;
+        if (doProcessContextEvents() == 0 || errno == EINTR) continue;
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+            PLOG(ERROR) << "Worker: ibv_get_async_event";
+        break;
+    }
 }
 
 void WorkerPool::monitorWorker() {
@@ -698,8 +723,7 @@ void WorkerPool::monitorWorker() {
 
         if (!(event.events & EPOLLIN)) continue;
 
-        if (event.data.fd == context_.context()->async_fd)
-            doProcessContextEvents();
+        if (event.data.fd == context_.context()->async_fd) drainContextEvents();
     }
 }
 
@@ -731,6 +755,7 @@ bool WorkerPool::selectUnpausedRail(const TransferMetadata::SegmentDesc &desc,
 }
 
 void WorkerPool::markRailFailed(const std::string &peer_nic_path) {
+    if (!context_.active()) return;  // Local failure, not a peer rail failure.
     std::lock_guard<std::mutex> lock(rail_state_lock_);
     auto &state = rail_states_[peer_nic_path];
     state.error_count++;

@@ -45,6 +45,8 @@ class WorkerPool {
     void monitorWorker();
 
     int doProcessContextEvents();
+    void drainContextEvents();
+    void failUnpostedSlices(const std::vector<Transport::Slice *> &slices);
 
     // Simplified rail monitor: pause problematic paths for a cooldown period
     struct RailState {
@@ -118,7 +120,7 @@ class WorkerPool {
     const static int kRailErrorThreshold = 5;  // Errors before pause
 
     // Context-level health tracking
-    int context_failure_count_ = 0;
+    std::atomic<int> context_failure_count_{0};
     const static int kContextFailureThreshold =
         32;  // consecutive all-rails-failed
 };
