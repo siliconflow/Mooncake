@@ -5205,7 +5205,6 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     const uint8_t freq = promotion_sketch_->increment(admission_key);
     if (freq < promotion_admission_threshold_) {
         MasterMetricManager::instance().inc_promotion_rejected_frequency();
-        MasterMetricManager::instance().inc_promotion_rejected_frequency();
         LogSummaryStats::Instance().RecordPromotionRejected(0);
         return;
     }
@@ -5216,7 +5215,6 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     const double used_ratio =
         MasterMetricManager::instance().get_global_mem_used_ratio();
     if (used_ratio >= eviction_high_watermark_ratio_) {
-        MasterMetricManager::instance().inc_promotion_rejected_watermark();
         MasterMetricManager::instance().inc_promotion_rejected_watermark();
         LogSummaryStats::Instance().RecordPromotionRejected(1);
         return;
@@ -5250,7 +5248,6 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     // relaxed because the value is purely advisory.
     if (promotion_in_flight_.load(std::memory_order_relaxed) >=
         promotion_queue_limit_) {
-        MasterMetricManager::instance().inc_promotion_rejected_cap();
         MasterMetricManager::instance().inc_promotion_rejected_cap();
         LogSummaryStats::Instance().RecordPromotionRejected(2);
         return;
@@ -5295,7 +5292,6 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
                            .holder_id = holder_id});
     promotion_in_flight_.fetch_add(1, std::memory_order_relaxed);
     MasterMetricManager::instance().inc_promotion_in_flight();
-    MasterMetricManager::instance().inc_promotion_admitted();
     MasterMetricManager::instance().inc_promotion_admitted();
     LogSummaryStats::Instance().RecordPromotionAdmitted();
     VLOG(1) << "promotion_queued key=" << key << " size=" << object_size;
@@ -6047,7 +6043,6 @@ void MasterService::DiscardExpiredProcessingReplicas(
             task_it = tenant_state.promotion_tasks.erase(task_it);
             promotion_in_flight_.fetch_sub(1, std::memory_order_relaxed);
             MasterMetricManager::instance().dec_promotion_in_flight();
-            MasterMetricManager::instance().inc_promotion_expired();
             MasterMetricManager::instance().inc_promotion_expired();
             LogSummaryStats::Instance().RecordPromotionExpired();
         }
