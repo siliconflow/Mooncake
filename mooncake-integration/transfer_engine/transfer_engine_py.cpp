@@ -722,7 +722,11 @@ int TransferEnginePy::getBatchTransferStatus(
             LOG_ASSERT(s.ok());
             if (status.s == TransferStatusEnum::COMPLETED) {
                 engine_->freeBatchID(entry.first);
-                LOG(INFO) << "Batch Transfer completed!";
+                // No log line here on purpose: this is the per-batch success
+                // path of every store I/O (including offload and promotion
+                // transfers), so one INFO line per batch flooded the summary
+                // lines the operator actually needs ([HB-SUM]/[OFFLOAD-TICK]/
+                // [PROMO-SUM]). Failures and timeouts below still log.
                 remove_ids.insert(entry.first);
             } else if (status.s == TransferStatusEnum::FAILED) {
                 failed_or_timeout = true;
