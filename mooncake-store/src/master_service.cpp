@@ -5297,6 +5297,22 @@ void MasterService::TryPushPromotionQueue(const ObjectIdentity& object_id) {
     VLOG(1) << "promotion_queued key=" << key << " size=" << object_size;
 }
 
+void MasterService::ErasePromotionQueueEntry(const UUID& client_id,
+                                             const std::string& tenant_id,
+                                             const std::string& user_key) {
+    ScopedLocalDiskSegmentAccess local_disk_segment_access =
+        segment_manager_.getLocalDiskSegmentAccess();
+    auto& client_local_disk_segment =
+        local_disk_segment_access.getClientLocalDiskSegment();
+    auto it = client_local_disk_segment.find(client_id);
+    if (it == client_local_disk_segment.end()) {
+        return;
+    }
+    MutexLocker locker(&it->second->offloading_mutex_);
+    it->second->promotion_objects.erase(
+        MakeTenantScopedStorageKey(tenant_id, user_key));
+}
+
 auto MasterService::PromotionObjectHeartbeat(const UUID& client_id)
     -> tl::expected<std::vector<PromotionTaskItem>, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(snapshot_mutex_);
@@ -5466,8 +5482,15 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     // complete" — that would risk committing someone else's half-written
     // replica.
     auto task_it = tenant_state.promotion_tasks.find(object_id.user_key);
-    if (task_it == tenant_state.promotion_tasks.end() ||
-        task_it->second.alloc_id == 0) {
+    if (task_it == tenant_state.promotion_tasks.end()) {
+        // The task is gone (reaper sweep or a concurrent notify). Drop the queue
+        // entry too, otherwise a stale one keeps being handed out.
+        ErasePromotionQueueEntry(client_id, object_id.tenant_id,
+                                 object_id.user_key);
+        return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
+    }
+    if (task_it->second.alloc_id == 0) {
+        // Live task that has not allocated yet: it still owns its queue entry.
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
     }
 
@@ -5526,18 +5549,8 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
 
     // Erase the per-client promotion_objects entry (best-effort; the
     // heartbeat may have already drained it).
-    {
-        ScopedLocalDiskSegmentAccess local_disk_segment_access =
-            segment_manager_.getLocalDiskSegmentAccess();
-        auto& client_local_disk_segment =
-            local_disk_segment_access.getClientLocalDiskSegment();
-        auto it = client_local_disk_segment.find(client_id);
-        if (it != client_local_disk_segment.end()) {
-            MutexLocker locker(&it->second->offloading_mutex_);
-            it->second->promotion_objects.erase(MakeTenantScopedStorageKey(
-                object_id.tenant_id, object_id.user_key));
-        }
-    }
+    ErasePromotionQueueEntry(client_id, object_id.tenant_id,
+                             object_id.user_key);
 
     if (!committed) {
         return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
@@ -5563,7 +5576,10 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
         // No task to release. Either the reaper already swept it, or the
         // client never had a task here. Return OK to keep this RPC
         // idempotent — repeated failure notifications on the same key
-        // should be safe.
+        // should be safe. Still drop the queue entry: this is exactly the case
+        // that used to leak it.
+        ErasePromotionQueueEntry(client_id, object_id.tenant_id,
+                                 object_id.user_key);
         return {};
     }
 
@@ -5597,18 +5613,8 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     // Clear the holder's per-client promotion_objects entry. Same
     // best-effort cleanup pattern as NotifyPromotionSuccess — the
     // heartbeat may have already drained it.
-    {
-        ScopedLocalDiskSegmentAccess local_disk_segment_access =
-            segment_manager_.getLocalDiskSegmentAccess();
-        auto& client_local_disk_segment =
-            local_disk_segment_access.getClientLocalDiskSegment();
-        auto it = client_local_disk_segment.find(client_id);
-        if (it != client_local_disk_segment.end()) {
-            MutexLocker locker(&it->second->offloading_mutex_);
-            it->second->promotion_objects.erase(MakeTenantScopedStorageKey(
-                object_id.tenant_id, object_id.user_key));
-        }
-    }
+    ErasePromotionQueueEntry(client_id, object_id.tenant_id,
+                             object_id.user_key);
 
     return {};
 }
@@ -6212,6 +6218,12 @@ void MasterService::DiscardExpiredProcessingReplicas(
             AbortTenantQuota(tenant_it->first,
                              task_it->second.reserved_quota_charge_bytes);
             task_it->second.reserved_quota_charge_bytes = 0;
+            // The client may never have pulled this task (that is why it
+            // expired), so drop the per-client queue entry as well; otherwise
+            // the map leaks one entry per expired task and those stale entries
+            // keep consuming PromotionObjectHeartbeat's pull budget.
+            ErasePromotionQueueEntry(task_it->second.holder_id, tenant_it->first,
+                                     task_it->first);
             // Same reason as above: counted, not printed per key. Reported as
             // expired= in [PROMO-SUM].
             VLOG(2) << "Promotion task expired for key: " << task_it->first;
