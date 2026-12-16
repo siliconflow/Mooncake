@@ -160,7 +160,6 @@ int WorkerPool::submitPostSend(
 
     SliceList slice_list_map[kShardCount];
     uint64_t submitted_slice_count = 0;
-    int all_rails_failed_count = 0;
     thread_local std::unordered_map<int, uint64_t> failed_target_ids;
     for (auto &slice : slice_list) {
         if (failed_target_ids.count(slice->target_id)) {
@@ -205,8 +204,10 @@ int WorkerPool::submitPostSend(
         // Bypass paused peer rails on initial submission; see also
         // performPostSend() and redispatch().
         if (!selectUnpausedRail(*peer_segment_desc, buffer_id, device_id)) {
+            // Fast-fail slices for this peer without marking the local
+            // RdmaContext inactive: paused rails may be caused by a single
+            // faulty peer NIC/segment rather than local hardware failure.
             slice->markFailed();  // All rails unavailable
-            all_rails_failed_count++;
             continue;
         }
         slice->rdma.dest_rkey =
@@ -250,14 +251,6 @@ int WorkerPool::submitPostSend(
         parked_worker_count_.load(std::memory_order_acquire) > 0) {
         std::lock_guard<std::mutex> lock(cond_mutex_);
         cond_var_.notify_all();
-    }
-
-    // Context-level health tracking: if all slices failed due to no available
-    // rails, increment the context failure counter. This detects catastrophic
-    // local RNIC hardware failure where all paths through the RNIC are down.
-    if (submitted_slice_count == 0 &&
-        all_rails_failed_count == (int)slice_list.size()) {
-        markContextFailure();
     }
 
     return 0;
