@@ -63,6 +63,9 @@ class WorkerPool {
     void handlePathFailure(const std::string &peer_nic_path,
                            RdmaEndPoint *endpoint = nullptr);
 
+    bool selectUnpausedRail(const TransferMetadata::SegmentDesc &desc,
+                            int buffer_id, int &device_id);
+
     // Context-level health tracking for catastrophic hardware failure.
     // When all rails through a local RNIC are unavailable, increment the
     // failure counter. Reset on any success. Mark context inactive after
@@ -112,8 +115,7 @@ class WorkerPool {
     std::mutex rail_state_lock_;
 
     // Rail monitor configuration
-    const static int kRailErrorThreshold = 5;            // Errors before pause
-    const static uint64_t kRailPauseNs = 1000000000ull;  // 1 second pause
+    const static int kRailErrorThreshold = 5;  // Errors before pause
 
     // Context-level health tracking
     int context_failure_count_ = 0;

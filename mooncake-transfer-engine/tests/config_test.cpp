@@ -27,8 +27,27 @@ class PkeyIndexEnvTest : public ::testing::Test {
         ::unsetenv("MC_PKEY_INDEX");
         ::unsetenv("MC_AUTO_GID_MAX_RETRIES");
         ::unsetenv("MC_IB_SL");
+        ::unsetenv("MC_RDMA_RAIL_PAUSE_SECONDS");
     }
 };
+
+TEST_F(PkeyIndexEnvTest, RdmaRailPauseSeconds) {
+    constexpr auto env = "MC_RDMA_RAIL_PAUSE_SECONDS";
+    ::unsetenv(env);
+    GlobalConfig config;
+    loadGlobalConfig(config);
+    EXPECT_EQ(config.rdma_rail_pause_seconds, 30u);
+    for (auto value : {"1", "3599"}) {
+        ASSERT_EQ(::setenv(env, value, 1), 0);
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.rdma_rail_pause_seconds, std::stoul(value));
+    }
+    for (auto value : {"0", "-1", "3600", "30s", ""}) {
+        ASSERT_EQ(::setenv(env, value, 1), 0);
+        loadGlobalConfig(config);
+        EXPECT_EQ(config.rdma_rail_pause_seconds, 3599u) << value;
+    }
+}
 
 TEST_F(PkeyIndexEnvTest, DefaultIsZeroWhenUnset) {
     ::unsetenv("MC_PKEY_INDEX");
