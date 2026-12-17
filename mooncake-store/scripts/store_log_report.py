@@ -248,12 +248,18 @@ def main():
                      f.get("bw_buckets"), f.get("open_us"),
                      f.get("writev_us"), f.get("sync_us"),
                      f.get("sync_pct"), f.get("bw_us_max"),
-                     f.get("mb_per_s"), f.get("hb_interval_s")])
+                     f.get("mb_per_s"),
+                     f.get("build_us"), f.get("meta_us"),
+                     f.get("evict_rpc_us"), f.get("notify_rpc_us"),
+                     f.get("commit_us"), f.get("evict_us"),
+                     f.get("other_us"), f.get("hb_interval_s")])
     table("OFFLOAD-TICK (per offload-bearing tick; open/writev/sync = write "
-          "path phases)",
+          "syscall phases, build/meta/rpc/commit = non-IO phases)",
           ["ts", "keys", "buckets", "bytes", "write_us", "work_us", "para",
            "period_us", "duty", "bw_bkts", "open_us", "writev_us",
-           "sync_us", "sync_%", "bw_us_max", "MB/s", "hb_s"], rows,
+           "sync_us", "sync_%", "bw_us_max", "MB/s",
+           "build_us", "meta_us", "evict_rpc", "notify_rpc",
+           "commit_us", "evict_us", "other_us", "hb_s"], rows,
           args.limit)
 
     rows = []
@@ -273,10 +279,21 @@ def main():
         rows.append([ts, f.get("window_ms"), f.get("calls"), f.get("keys"),
                      f.get("buckets"), f.get("bytes"),
                      f.get("single_key_bucket_ratio"), f.get("read_us_max"),
-                     f.get("agg_thr_mb_s")])
-    table("READ-SUM (windowed reads)", ["ts", "window_ms", "calls", "keys",
-                                        "buckets", "bytes", "1key_ratio",
-                                        "us_max", "agg_mb_s"], rows,
+                     f.get("agg_thr_mb_s"),
+                     f.get("rp_calls"), f.get("rp_queue_us_avg"),
+                     f.get("rp_alloc_us_avg"), f.get("rp_lock_us_avg"),
+                     f.get("rp_plan_us_avg"), f.get("rp_total_us_avg"),
+                     f.get("rp_total_us_max"),
+                     f.get("rp_open_us_avg"), f.get("rp_pread_us_avg"),
+                     f.get("rp_merge_us_avg")])
+    table("READ-SUM (windowed reads + per-call read-path phases)", ["ts",
+                                        "window_ms", "calls", "keys", "buckets",
+                                        "bytes", "1key_ratio", "us_max",
+                                        "agg_mb_s", "rp_calls", "rp_queue_avg",
+                                        "rp_alloc_avg", "rp_lock_avg",
+                                        "rp_plan_avg", "rp_total_avg",
+                                        "rp_total_max", "rp_open_avg",
+                                        "rp_pread_avg", "rp_merge_avg"], rows,
           args.limit)
 
     # 5. slow RPCs
