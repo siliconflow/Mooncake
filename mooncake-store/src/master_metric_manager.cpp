@@ -851,6 +851,19 @@ int64_t MasterMetricManager::get_mem_cache_hit_bytes() {
 int64_t MasterMetricManager::get_file_cache_hit_bytes() {
     return file_cache_hit_bytes_.value();
 }
+// Lifetime Get-outcome counters, read by the [GET-SUM] summary window.
+int64_t MasterMetricManager::get_mem_cache_hit_nums() {
+    return mem_cache_hit_nums_.value();
+}
+int64_t MasterMetricManager::get_file_cache_hit_nums() {
+    return file_cache_hit_nums_.value();
+}
+int64_t MasterMetricManager::get_valid_get_nums() {
+    return valid_get_nums_.value();
+}
+int64_t MasterMetricManager::get_total_get_nums() {
+    return total_get_nums_.value();
+}
 void MasterMetricManager::inc_mem_cache_nums(int64_t val) {
     mem_cache_nums_.inc(val);
 }

@@ -31,6 +31,12 @@ struct LogSummaryStats {
     std::atomic<int64_t> free_min{std::numeric_limits<int64_t>::max()};
     std::atomic<int64_t> largest_min{std::numeric_limits<int64_t>::max()};
     std::atomic<int64_t> largest_max{0};
+    // Largest single request that failed inside the window. Together with
+    // free_min / largest_max this separates the two failure modes:
+    //   free_min ~ 0                     -> the pool is genuinely full
+    //   largest_max < fail_req_max       -> the pool has space but it is
+    //                                       fragmented (or quota-limited)
+    std::atomic<int64_t> alloc_fail_req_max{0};
 
     // ---- eviction window (fed by BatchEvict) ----
     std::atomic<int64_t> evict_cycles{0};
@@ -42,6 +48,11 @@ struct LogSummaryStats {
     // Offload tasks reaped by DiscardExpiredProcessingReplicas. Counted here
     // instead of logging one WARNING per key.
     std::atomic<int64_t> offload_expired{0};
+    // Replicas released because their Put was abandoned mid-flight
+    // (ReleaseExpiredDiscardedReplicas). Large values mean the client wrote
+    // bytes the store never accounting for, i.e. the effective write rate is
+    // lower than the allocation rate suggests.
+    std::atomic<int64_t> evict_released_discarded{0};
 
     // ---- SSD read window (client side, fed by BucketStorageBackend::BatchLoad)
     // ----
@@ -125,17 +136,20 @@ struct LogSummaryStats {
         AtomicMin(free_min, free_space);
         AtomicMin(largest_min, largest_free);
         AtomicMax(largest_max, largest_free);
+        AtomicMax(alloc_fail_req_max, bytes);
     }
 
     void RecordEviction(int64_t evicted, int64_t freed_bytes,
                         int64_t queued, int64_t push_skipped,
-                        int64_t force_dropped) {
+                        int64_t force_dropped, int64_t released_discarded = 0) {
         evict_cycles.fetch_add(1, std::memory_order_relaxed);
         evict_evicted.fetch_add(evicted, std::memory_order_relaxed);
         evict_freed_bytes.fetch_add(freed_bytes, std::memory_order_relaxed);
         offload_queued.fetch_add(queued, std::memory_order_relaxed);
         offload_push_skip.fetch_add(push_skipped, std::memory_order_relaxed);
         offload_force_drop.fetch_add(force_dropped, std::memory_order_relaxed);
+        evict_released_discarded.fetch_add(released_discarded,
+                                           std::memory_order_relaxed);
     }
 
     struct AllocWindow {
@@ -147,6 +161,7 @@ struct LogSummaryStats {
         int64_t free_min = 0;
         int64_t largest_min = 0;
         int64_t largest_max = 0;
+        int64_t fail_req_max = 0;
     };
 
     AllocWindow TakeAllocWindow() {
@@ -163,6 +178,8 @@ struct LogSummaryStats {
             largest_min.exchange(std::numeric_limits<int64_t>::max(),
                                  std::memory_order_relaxed);
         window.largest_max = largest_max.exchange(0, std::memory_order_relaxed);
+        window.fail_req_max =
+            alloc_fail_req_max.exchange(0, std::memory_order_relaxed);
         if (free_min_sample != std::numeric_limits<int64_t>::max()) {
             window.has_free_sample = true;
             window.free_min = free_min_sample;
@@ -179,6 +196,7 @@ struct LogSummaryStats {
         int64_t push_skip = 0;
         int64_t force_drop = 0;
         int64_t offload_expired = 0;
+        int64_t released_discarded = 0;
     };
 
     EvictWindow TakeEvictWindow() {
@@ -194,6 +212,8 @@ struct LogSummaryStats {
             offload_force_drop.exchange(0, std::memory_order_relaxed);
         window.offload_expired =
             offload_expired.exchange(0, std::memory_order_relaxed);
+        window.released_discarded =
+            evict_released_discarded.exchange(0, std::memory_order_relaxed);
         return window;
     }
 
@@ -360,6 +380,54 @@ struct LogSummaryStats {
         window.items = put_items.exchange(0, std::memory_order_relaxed);
         window.replicas = put_replicas.exchange(0, std::memory_order_relaxed);
         window.promo_alloc = promo_alloc.exchange(0, std::memory_order_relaxed);
+        return window;
+    }
+
+    // ---- bucket write phases (client side, fed by
+    // BucketStorageBackend::WriteBucket) ----
+    // One bucket write is: open (O_CREAT|O_TRUNC, which must free the extents of
+    // the previous 400 MB file when the filesystem is full) -> writev into the
+    // page cache -> fdatasync (the only phase that waits for the device).
+    // Summing these per window answers "is the write path slow because of the
+    // device, the filesystem, or the syscall pattern" without a profiler:
+    //   sync_us ~ 0            -> writes never reach the device (and durability
+    //                             is not actually enforced)
+    //   sync_us >> write_us    -> device / writeback bound
+    //   open_us >> write_us    -> filesystem (truncate / extent allocation)
+    std::atomic<int64_t> bw_buckets{0};
+    std::atomic<int64_t> bw_bytes{0};
+    std::atomic<int64_t> bw_open_us{0};
+    std::atomic<int64_t> bw_write_us{0};
+    std::atomic<int64_t> bw_sync_us{0};
+    std::atomic<int64_t> bw_us_max{0};
+
+    void RecordBucketWrite(int64_t bytes, int64_t open_us, int64_t write_us,
+                           int64_t sync_us) {
+        bw_buckets.fetch_add(1, std::memory_order_relaxed);
+        bw_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        bw_open_us.fetch_add(open_us, std::memory_order_relaxed);
+        bw_write_us.fetch_add(write_us, std::memory_order_relaxed);
+        bw_sync_us.fetch_add(sync_us, std::memory_order_relaxed);
+        AtomicMax(bw_us_max, open_us + write_us + sync_us);
+    }
+
+    struct BucketWriteWindow {
+        int64_t buckets = 0;
+        int64_t bytes = 0;
+        int64_t open_us = 0;
+        int64_t write_us = 0;
+        int64_t sync_us = 0;
+        int64_t us_max = 0;
+    };
+
+    BucketWriteWindow TakeBucketWriteWindow() {
+        BucketWriteWindow window;
+        window.buckets = bw_buckets.exchange(0, std::memory_order_relaxed);
+        window.bytes = bw_bytes.exchange(0, std::memory_order_relaxed);
+        window.open_us = bw_open_us.exchange(0, std::memory_order_relaxed);
+        window.write_us = bw_write_us.exchange(0, std::memory_order_relaxed);
+        window.sync_us = bw_sync_us.exchange(0, std::memory_order_relaxed);
+        window.us_max = bw_us_max.exchange(0, std::memory_order_relaxed);
         return window;
     }
 };

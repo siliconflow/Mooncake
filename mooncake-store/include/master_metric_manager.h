@@ -45,6 +45,19 @@ class MasterMetricManager {
     void dec_file_cache_nums(int64_t val = 1);
     void reset_cache_total_nums();
 
+    // Lifetime Get-outcome counters. They are cumulative (Prometheus style);
+    // the [GET-SUM] summary line differences them per window.
+    //   mem_cache_hit_nums  : GetReplicaList answered from the DRAM pool
+    //   file_cache_hit_nums : answered from the SSD (a *slow* hit)
+    //   valid_get_nums      : GetReplicaList found the key at all
+    //   total_get_nums      : GetReplicaList requests seen
+    // so total_get - valid_get is the true miss count (nothing anywhere, the
+    // client has to recompute) and mem/file split the hits by tier.
+    int64_t get_mem_cache_hit_nums();
+    int64_t get_file_cache_hit_nums();
+    int64_t get_valid_get_nums();
+    int64_t get_total_get_nums();
+
     void inc_valid_get_nums(int64_t val = 1);
     void inc_total_get_nums(int64_t val = 1);
 
