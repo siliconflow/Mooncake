@@ -765,6 +765,11 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         }
         const int64_t bucket_work_us =
             offload_us_sum.load(std::memory_order_relaxed);
+        // Read-and-reset the bucket-write phase window (fed by
+        // BucketStorageBackend::WriteBucket on the write worker threads).
+        // Taken here so the phases describe exactly the buckets of this tick.
+        const auto bucket_write =
+            LogSummaryStats::Instance().TakeBucketWriteWindow();
         last_offload_tick_start_ = tick_start;
         last_offload_tick_end_ = write_end;
         has_last_offload_tick_ = true;
@@ -786,11 +791,58 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                   << " failed=" << failed_tasks.size()
                   << " period_us=" << period_us << " idle_us=" << idle_us
                   << " duty=" << duty
+                  // Write-path phase split of the buckets written in this tick
+                  // (see LogSummaryStats::RecordBucketWrite). Sums are over all
+                  // buckets and all write threads, so compare them with each
+                  // other, not with period_us:
+                  //   open_us  : O_CREAT|O_TRUNC (must free the old 400 MB
+                  //              file's extents -> filesystem cost)
+                  //   writev_us: buffered copy into the page cache (CPU cost)
+                  //   sync_us  : fdatasync, the only phase that waits for the
+                  //              device (device cost + writeback throttling)
+                  << " bw_buckets=" << bucket_write.buckets
+                  << " bw_bytes=" << byte_size_to_string(
+                                        static_cast<uint64_t>(
+                                            bucket_write.bytes))
+                  << " open_us=" << bucket_write.open_us
+                  << " writev_us=" << bucket_write.write_us
+                  << " sync_us=" << bucket_write.sync_us
+                  << " sync_pct="
+                  << (bucket_write.open_us + bucket_write.write_us +
+                                  bucket_write.sync_us >
+                              0
+                          ? 100.0 * static_cast<double>(bucket_write.sync_us) /
+                                static_cast<double>(
+                                    bucket_write.open_us +
+                                    bucket_write.write_us +
+                                    bucket_write.sync_us)
+                          : 0.0)
+                  << " bw_us_max=" << bucket_write.us_max
+                  << " mb_per_s="
+                  << (write_us > 0 && bucket_write.bytes > 0
+                          ? static_cast<double>(bucket_write.bytes) / 1e6 /
+                                (static_cast<double>(write_us) / 1e6)
+                          : 0.0)
                   << " hb_interval_s="
                   << config_.heartbeat_interval_seconds;
 
         const auto ssd_evict =
             LogSummaryStats::Instance().TakeSsdEvictWindow();
+        // Instantaneous write rate of this tick and the FIFO horizon it implies
+        // for this pod's SSD quota (horizon_s = quota / write_rate). Together
+        // with the master's [CAP-SUM] W_dram_s this is the total residence
+        // window W_total = W_dram_s + horizon_s. Per-tick values are noisy
+        // (period_us varies with the eviction cadence), so aggregate over pods
+        // and ticks offline before reading anything into a single line.
+        const double write_mb_s =
+            period_us > 0
+                ? (static_cast<double>(tick_bytes) / 1e6) /
+                      (static_cast<double>(period_us) / 1e6)
+                : 0.0;
+        const double ssd_horizon_s =
+            write_mb_s > 0.0
+                ? static_cast<double>(ssd_evict.quota) / (write_mb_s * 1e6)
+                : 0.0;
         LOG(INFO) << "[SSD-EVICT] evict_checks=" << ssd_evict.triggered
                   << " prepared_buckets=" << ssd_evict.prepared_buckets
                   << " prepared_keys=" << ssd_evict.prepared_keys
@@ -807,7 +859,9 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                          static_cast<uint64_t>(
                              ssd_evict.quota > ssd_evict.total_size
                                  ? ssd_evict.quota - ssd_evict.total_size
-                                 : 0));
+                                 : 0))
+                  << " write_mb_s=" << write_mb_s
+                  << " horizon_s=" << ssd_horizon_s;
     }
     // ------------------------------------------------------------------------
 

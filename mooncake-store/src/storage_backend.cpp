@@ -2287,6 +2287,20 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     int64_t bucket_id, std::shared_ptr<BucketMetadata> bucket_metadata,
     std::vector<iovec>& iovs) {
     namespace fs = std::filesystem;
+    // Phase timing for the write path. `open` includes O_CREAT|O_TRUNC, i.e.
+    // releasing the extents of the previous version of this ~400 MB file;
+    // `write` fills the page cache (buffered, no O_DIRECT on this path) and
+    // `sync` is the only phase that actually waits for the device. Reported
+    // per window as [OFFLOAD-TICK] open_us/writev_us/sync_us, which is what
+    // separates "device bound" from "filesystem bound" without a profiler.
+    const auto bucket_write_start = std::chrono::steady_clock::now();
+    auto us_since = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+    int64_t write_us = 0;
+    int64_t sync_us = 0;
     auto bucket_data_path_res = GetBucketDataPath(bucket_id);
     if (!bucket_data_path_res) {
         LOG(ERROR) << "Failed to get bucket data path, bucket_id=" << bucket_id;
@@ -2300,6 +2314,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         return tl::make_unexpected(ErrorCode::FILE_OPEN_FAIL);
     }
     auto file = std::move(open_file_result.value());
+    const int64_t open_us = us_since(bucket_write_start);
 
 #ifdef USE_URING
     // Try to use write_aligned for O_DIRECT I/O if file is UringFile
@@ -2341,8 +2356,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         }
 
         // Write using write_aligned
+        const auto phase_write_start = std::chrono::steady_clock::now();
         auto write_result =
             uring_file->write_aligned(write_buffer, aligned_size, 0);
+        write_us = us_since(phase_write_start);
         if (!write_result) {
             LOG(ERROR) << "write_aligned failed for: " << bucket_id
                        << ", error: " << write_result.error();
@@ -2359,6 +2376,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         // This prevents a crash from leaving valid metadata pointing at
         // incomplete data (write-ordering durability guarantee).
         auto sync_result = uring_file->datasync();
+        sync_us = us_since(phase_write_start);
         if (!sync_result) {
             LOG(ERROR) << "datasync failed for bucket: " << bucket_id;
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -2373,7 +2391,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
 #endif
     {
         // Fallback to vector_write for non-UringFile
+        const auto phase_write_start = std::chrono::steady_clock::now();
         auto write_result = file->vector_write(iovs.data(), iovs.size(), 0);
+        write_us = us_since(phase_write_start);
         if (!write_result) {
             LOG(ERROR) << "vector_write failed for: " << bucket_id
                        << ", error: " << write_result.error();
@@ -2393,6 +2413,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         // 4096 boundaries — matching the "uring read short of data" pattern
         // observed in stage-4 SSD-offload tests.
         auto sync_result = file->datasync();
+        sync_us = us_since(phase_write_start);
         if (!sync_result) {
             LOG(ERROR) << "datasync failed for bucket: " << bucket_id
                        << ", error: " << sync_result.error();
@@ -2422,6 +2443,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
             file_cache_.erase(bucket_data_path);
         }
     }
+    LogSummaryStats::Instance().RecordBucketWrite(
+        static_cast<int64_t>(bucket_metadata->data_size), open_us, write_us,
+        sync_us);
     auto store_bucket_metadata_result =
         StoreBucketMetadata(bucket_id, bucket_metadata);
     if (!store_bucket_metadata_result) {
