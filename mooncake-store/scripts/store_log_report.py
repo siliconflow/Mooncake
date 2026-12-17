@@ -143,11 +143,40 @@ def main():
     for ts, f, _ in data.get("EVICT-SUM", []):
         rows.append([ts, f.get("cycles"), f.get("evicted"), f.get("freed"),
                      f.get("offload_queued"), f.get("push_skip"),
-                     f.get("force_drop"), f.get("offload_expired")])
+                     f.get("force_drop"), f.get("offload_expired"),
+                     f.get("released_discarded")])
     table("EVICT-SUM (5s eviction window)", ["ts", "cycles", "evicted", "freed",
                                              "offload_q", "push_skip",
-                                             "force_drop", "offload_exp"],
+                                             "force_drop", "offload_exp",
+                                             "rel_discard"],
           rows, args.limit)
+
+    # Get outcome split: the line that says whether a dropped hit rate means
+    # "served from SSD instead of DRAM" (slow hit) or "not present at all".
+    rows = []
+    for ts, f, _ in data.get("GET-SUM", []):
+        rows.append([ts, f.get("reqs"), f.get("valid"), f.get("mem_hit"),
+                     f.get("file_hit"), f.get("other_hit"),
+                     f.get("not_found"), f.get("mem_rate"),
+                     f.get("file_rate"), f.get("hit_rate")])
+    table("GET-SUM (get outcomes; file_hit = slow SSD hit)",
+          ["ts", "reqs", "valid", "mem_hit", "file_hit", "other",
+           "not_found", "mem_rate", "file_rate", "hit_rate"], rows,
+          args.limit)
+
+    # Capacity / residence window: W_dram (fast/slow boundary) + the store-side
+    # FIFO horizon from [SSD-EVICT].
+    rows = []
+    for ts, f, _ in data.get("CAP-SUM", []):
+        rows.append([ts, f.get("dram_used"), f.get("dram_cap"),
+                     f.get("dram_used_ratio"), f.get("ssd_used"),
+                     f.get("ssd_quota"), f.get("alloc_bps"),
+                     f.get("W_dram_s")])
+    table("CAP-SUM (residence window inputs)", ["ts", "dram_used", "dram_cap",
+                                                "dram_ratio", "ssd_used",
+                                                "ssd_quota", "alloc_bps",
+                                                "W_dram_s"], rows,
+          args.limit)
 
     rows = []
     for ts, f, _ in data.get("EVICT-RESULT", []):
@@ -216,12 +245,15 @@ def main():
         rows.append([ts, f.get("keys"), f.get("buckets"), f.get("bytes"),
                      f.get("write_us"), f.get("bucket_work_us"),
                      f.get("para"), f.get("period_us"), f.get("duty"),
-                     f.get("hb_interval_s")])
-    table("OFFLOAD-TICK (per offload-bearing tick)", ["ts", "keys", "buckets",
-                                                      "bytes", "write_us",
-                                                      "work_us", "para",
-                                                      "period_us", "duty",
-                                                      "hb_s"], rows,
+                     f.get("bw_buckets"), f.get("open_us"),
+                     f.get("writev_us"), f.get("sync_us"),
+                     f.get("sync_pct"), f.get("bw_us_max"),
+                     f.get("mb_per_s"), f.get("hb_interval_s")])
+    table("OFFLOAD-TICK (per offload-bearing tick; open/writev/sync = write "
+          "path phases)",
+          ["ts", "keys", "buckets", "bytes", "write_us", "work_us", "para",
+           "period_us", "duty", "bw_bkts", "open_us", "writev_us",
+           "sync_us", "sync_%", "bw_us_max", "MB/s", "hb_s"], rows,
           args.limit)
 
     rows = []
@@ -229,11 +261,12 @@ def main():
         rows.append([ts, f.get("evict_checks"), f.get("prepared_buckets"),
                      f.get("prepared_keys"), f.get("deleted_buckets"),
                      f.get("evict_us"), f.get("ssd_used"),
-                     f.get("ssd_quota"), f.get("ssd_free")])
-    table("SSD-EVICT (per tick)", ["ts", "checks", "prep_buckets",
-                                   "prep_keys", "deleted", "evict_us",
-                                   "ssd_used", "ssd_quota", "ssd_free"], rows,
-          args.limit)
+                     f.get("ssd_quota"), f.get("ssd_free"),
+                     f.get("write_mb_s"), f.get("horizon_s")])
+    table("SSD-EVICT (per tick; horizon_s = quota / write rate)",
+          ["ts", "checks", "prep_buckets", "prep_keys", "deleted",
+           "evict_us", "ssd_used", "ssd_quota", "ssd_free", "write_MB/s",
+           "horizon_s"], rows, args.limit)
 
     rows = []
     for ts, f, _ in data.get("READ-SUM", []):
@@ -259,15 +292,18 @@ def main():
     for ts, f, _ in data.get("ALLOC-SUM", []):
         fail = int(as_float(f.get("fail"), 0) or 0)
         if fail > 0:
-            incidents.append((ts, fail))
+            incidents.append((ts, fail, f.get("fail_class"),
+                              f.get("fail_req_max"), f.get("free_min"),
+                              f.get("largest_max")))
     print("\n=== incident windows (ALLOC-SUM with fail>0) ===")
     if not incidents:
         print("  (none)")
     else:
-        for ts, fail in incidents:
-            print(f"  {ts}  fail={fail}")
+        for ts, fail, cls, req_max, free_min, largest in incidents:
+            print(f"  {ts}  fail={fail} class={cls} req_max={req_max} "
+                  f"free_min={free_min} largest_max={largest}")
         worst = max(incidents, key=lambda x: x[1])
-        print(f"  peak: {worst[0]} fail={worst[1]}")
+        print(f"  peak: {worst[0]} fail={worst[1]} class={worst[2]}")
 
 
 if __name__ == "__main__":
