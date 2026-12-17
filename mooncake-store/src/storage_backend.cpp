@@ -1309,8 +1309,13 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
     auto bucket_id = bucket_id_generator_->NextId();
     std::vector<iovec> iovs;
     std::vector<StorageObjectMetadata> metadatas;
+    const auto build_start = std::chrono::steady_clock::now();
     auto build_bucket_result =
         BuildBucket(bucket_id, batch_object, iovs, metadatas);
+    LogSummaryStats::Instance().RecordOffloadBuild(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - build_start)
+            .count());
     if (!build_bucket_result) {
         LOG(ERROR) << "Failed to build bucket with id: " << bucket_id;
         return tl::make_unexpected(build_bucket_result.error());
@@ -1324,7 +1329,12 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
 
     // Notify master about evicted keys BEFORE touching the files.
     if (eviction_handler && !pending.keys.empty()) {
+        const auto evict_rpc_start = std::chrono::steady_clock::now();
         eviction_handler(pending.keys);
+        LogSummaryStats::Instance().RecordOffloadEvictRpc(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - evict_rpc_start)
+                .count());
     }
 
     // Phase 2: delete evicted files NOW, before writing the new bucket, so
@@ -1337,7 +1347,12 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
         return tl::make_unexpected(write_bucket_result.error());
     }
     if (complete_handler != nullptr) {
+        const auto notify_start = std::chrono::steady_clock::now();
         auto error_code = complete_handler(bucket->keys, metadatas);
+        LogSummaryStats::Instance().RecordOffloadNotifyRpc(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - notify_start)
+                .count());
         if (error_code != ErrorCode::OK) {
             LOG(ERROR) << "Complete handler failed: " << error_code
                        << ", Key count: " << bucket->keys.size()
@@ -1348,6 +1363,7 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
 
     // Commit to metadata maps under exclusive lock.
     // Check for duplicate keys and rollback if any found.
+    const auto commit_start = std::chrono::steady_clock::now();
     {
         SharedMutexLocker lock(&mutex_);
 
@@ -1388,6 +1404,10 @@ tl::expected<int64_t, ErrorCode> BucketStorageBackend::BatchOffload(
         buckets_.emplace(bucket_id, std::move(bucket));
         lru_index_.emplace(now_ns, bucket_id);
     }
+    LogSummaryStats::Instance().RecordOffloadCommit(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - commit_start)
+            .count());
 
     return bucket_id;
 }
@@ -1430,8 +1450,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
     std::unordered_map<int64_t, std::vector<ReadPlan>> bucket_read_plans;
     std::vector<BucketReadGuard> bucket_guards;  // RAII guards for all buckets
 
+    const auto plan_wait_start = std::chrono::steady_clock::now();
     {
         SharedMutexLocker lock(&mutex_, shared_lock);
+        const auto plan_build_start = std::chrono::steady_clock::now();
         for (const auto& [key, dest_slice] : batch_object) {
             // Lookup key -> metadata
             auto object_it = object_bucket_map_.find(key);
@@ -1479,6 +1501,17 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
                 ReadPlan{key, metadata.bucket_id, metadata.offset,
                          metadata.key_size, metadata.data_size, dest_slice});
         }
+        // Shared-lock wait vs plan build: the first is contention with the
+        // writers (they take mutex_ exclusively for eviction/commit), the
+        // second is just metadata copies.
+        const auto plan_done = std::chrono::steady_clock::now();
+        LogSummaryStats::Instance().RecordReadPlan(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                plan_build_start - plan_wait_start)
+                .count(),
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                plan_done - plan_build_start)
+                .count());
     }
     // Lock released here - bucket files protected by BucketReadGuards
     // which remain alive until this function returns (~line bucket_guards
@@ -1537,6 +1570,13 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
             return file_res.error();
         }
         auto& file = file_res.value();
+        // Per-bucket phase accumulators (see RecordReadBucketPhase).
+        const int64_t open_us =
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - bucket_io_start)
+                .count();
+        int64_t pread_us = 0;
+        int64_t merge_us = 0;
 
         // ---- Merge optimization: sort by offset, merge adjacent reads ----
         // Group read_plans whose actual_offset values are within
@@ -1600,8 +1640,13 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
                     size_t aligned_size =
                         static_cast<size_t>(aligned_end - aligned_offset);
                     int64_t offset_in_buffer = actual_offset - aligned_offset;
+                    const auto pread_start = std::chrono::steady_clock::now();
                     read_res = uring_file->read_aligned(
                         plan.dest_slice.ptr, aligned_size, aligned_offset);
+                    pread_us +=
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - pread_start)
+                            .count();
                     if (read_res) {
                         if (read_res.value() < plan.dest_slice.size) {
                             LOG(ERROR) << "uring read short of data for key: "
@@ -1621,7 +1666,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
 #endif
                 {
                     iovec iov{plan.dest_slice.ptr, plan.dest_slice.size};
+                    const auto pread_start = std::chrono::steady_clock::now();
                     read_res = file->vector_read(&iov, 1, actual_offset);
+                    pread_us +=
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - pread_start)
+                            .count();
                 }
 
                 if (!read_res) {
@@ -1669,7 +1719,12 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
                     raw_buf, [](void* p) { free(p); });
 
                 iovec iov{merge_buf.get(), aligned_size};
+                const auto pread_start = std::chrono::steady_clock::now();
                 auto read_res = file->vector_read(&iov, 1, aligned_offset);
+                pread_us +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - pread_start)
+                        .count();
                 if (!read_res) {
                     LOG(ERROR) << "merged vector_read failed for bucket_id="
                                << bucket_id << ", aligned_offset="
@@ -1699,6 +1754,7 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
                 // seg_offset (zero under buffered I/O when seg_offset happens
                 // to be aligned; positive under O_DIRECT otherwise).
                 char* merge_base = static_cast<char*>(merge_buf.get());
+                const auto merge_start = std::chrono::steady_clock::now();
                 for (size_t k = group_start; k <= group_end; ++k) {
                     const auto& plan = *sorted_plans[k];
                     int64_t key_offset = plan.offset + plan.key_size;
@@ -1708,6 +1764,10 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
                                 plan.dest_slice.size);
                     bucket_bytes += plan.data_size;
                 }
+                merge_us +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - merge_start)
+                        .count();
             }
             ++idx;
         }
@@ -1727,6 +1787,8 @@ tl::expected<void, ErrorCode> BucketStorageBackend::BatchLoad(
                   << " elapsed_us=" << bucket_elapsed_us
                   << " preads=" << read_plans.size()
                   << " per_key_us=" << (read_plans.empty() ? 0 : bucket_elapsed_us / static_cast<int64_t>(read_plans.size()));
+        LogSummaryStats::Instance().RecordReadBucketPhase(open_us, pread_us,
+                                                         merge_us);
         LogSummaryStats::Instance().RecordRead(
             static_cast<int64_t>(read_plans.size()), 1,
             static_cast<int64_t>(bucket_bytes),
@@ -2446,8 +2508,13 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
     LogSummaryStats::Instance().RecordBucketWrite(
         static_cast<int64_t>(bucket_metadata->data_size), open_us, write_us,
         sync_us);
+    const auto meta_start = std::chrono::steady_clock::now();
     auto store_bucket_metadata_result =
         StoreBucketMetadata(bucket_id, bucket_metadata);
+    LogSummaryStats::Instance().RecordOffloadMeta(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - meta_start)
+            .count());
     if (!store_bucket_metadata_result) {
         LOG(ERROR) << "Failed to store bucket metadata, error: "
                    << store_bucket_metadata_result.error();

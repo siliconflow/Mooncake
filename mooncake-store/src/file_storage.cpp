@@ -363,6 +363,10 @@ tl::expected<FileStorage::BatchGetResult, ErrorCode> FileStorage::BatchGet(
     const std::vector<std::string>& keys, const std::vector<int64_t>& sizes) {
     auto start_time = std::chrono::steady_clock::now();
     auto allocate_res = AllocateBatch(keys, sizes);
+    const int64_t alloc_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start_time)
+            .count();
     if (!allocate_res) {
         LOG(ERROR) << "Failed to allocate batch objects";
         return tl::make_unexpected(allocate_res.error());
@@ -397,6 +401,10 @@ tl::expected<FileStorage::BatchGetResult, ErrorCode> FileStorage::BatchGet(
                             .count();
     VLOG(3) << "Time taken for FileStorage::BatchGet: " << elapsed_time
             << "us, key size: " << keys.size() << ", batch_id: " << batch_id;
+    // Read-path phase summary (see [READ-SUM]): alloc vs whole request. The
+    // per-bucket IO and the metadata plan are recorded deeper (BatchLoad).
+    LogSummaryStats::Instance().RecordReadCall(
+        alloc_us, static_cast<int64_t>(elapsed_time));
     return batch_result;
 }
 
@@ -770,6 +778,14 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
         // Taken here so the phases describe exactly the buckets of this tick.
         const auto bucket_write =
             LogSummaryStats::Instance().TakeBucketWriteWindow();
+        // Same for the non-IO phases of BatchOffload (build / meta / the two
+        // master RPCs / exclusive-lock commit). See RecordOffload* in
+        // log_summary.h. Together with bucket_write and ssd_evict (prepare +
+        // finalize) they partition bucket_work_us; the remainder is `other_us`.
+        const auto bo =
+            LogSummaryStats::Instance().TakeOffloadPhaseWindow();
+        const auto ssd_evict =
+            LogSummaryStats::Instance().TakeSsdEvictWindow();
         last_offload_tick_start_ = tick_start;
         last_offload_tick_end_ = write_end;
         has_last_offload_tick_ = true;
@@ -823,11 +839,34 @@ tl::expected<void, ErrorCode> FileStorage::OffloadObjects(
                           ? static_cast<double>(bucket_write.bytes) / 1e6 /
                                 (static_cast<double>(write_us) / 1e6)
                           : 0.0)
+                  // ---- non-IO phases of one bucket (patch 0016) ----
+                  // All are summed over the tick's buckets, like bucket_work_us.
+                  //   build_us     BuildBucket (iovec + metadata assembly)
+                  //   meta_us      StoreBucketMetadata (.meta file write)
+                  //   evict_rpc_us BatchEvictDiskReplica master RPC per bucket
+                  //   notify_rpc_us NotifyOffloadSuccess master RPC per bucket
+                  //   commit_us    exclusive mutex_ commit (dup-check + 486
+                  //                map inserts + lru_index_)
+                  //   evict_us     PrepareEviction+FinalizeEviction, taken from
+                  //                the [SSD-EVICT] window (prepare + delete)
+                  //   other_us     bucket_work_us minus everything above
+                  << " build_us=" << bo.build_us
+                  << " meta_us=" << bo.meta_us
+                  << " evict_rpc_us=" << bo.evict_rpc_us
+                  << " notify_rpc_us=" << bo.notify_rpc_us
+                  << " commit_us=" << bo.commit_us
+                  << " evict_us=" << ssd_evict.evict_us
+                  << " other_us="
+                  << std::max<int64_t>(
+                         0, bucket_work_us -
+                                (bucket_write.open_us + bucket_write.write_us +
+                                 bucket_write.sync_us + bo.build_us +
+                                 bo.meta_us + bo.evict_rpc_us +
+                                 bo.notify_rpc_us + bo.commit_us +
+                                 ssd_evict.evict_us))
                   << " hb_interval_s="
                   << config_.heartbeat_interval_seconds;
 
-        const auto ssd_evict =
-            LogSummaryStats::Instance().TakeSsdEvictWindow();
         // Instantaneous write rate of this tick and the FIFO horizon it implies
         // for this pod's SSD quota (horizon_s = quota / write_rate). Together
         // with the master's [CAP-SUM] W_dram_s this is the total residence
@@ -1148,6 +1187,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                 last_ms, now_ms, std::memory_order_relaxed)) {
             const auto read_window =
                 LogSummaryStats::Instance().TakeReadWindow();
+            // Read-path phases: taken on every emission (cheap) so a window
+            // with phases but no bucket reads is not silently dropped.
+            const auto rp = LogSummaryStats::Instance().TakeReadPhaseWindow();
             if (read_window.calls > 0) {
                 const double thr_mb_s =
                     read_window.us_sum > 0
@@ -1170,7 +1212,38 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
                           << " single_key_bucket_ratio=" << single_key_ratio
                           << " read_us_sum=" << read_window.us_sum
                           << " read_us_max=" << read_window.us_max
-                          << " agg_thr_mb_s=" << thr_mb_s;
+                          << " agg_thr_mb_s=" << thr_mb_s
+                          // ---- read-path phase breakdown (patch 0017) ----
+                          // One store-side Get call = queue (pool wait) +
+                          // alloc (dest slices) + lock (shared metadata lock
+                          // wait) + plan (metadata copy) + io (open+pread+
+                          // merge, the part in read_us_sum). total is the whole
+                          // FileStorage::BatchGet. Averages are per call
+                          // (rp.calls) for call-level fields and per bucket
+                          // (rp.buckets) for bucket-level fields.
+                          << " rp_calls=" << rp.calls
+                          << " rp_queue_us_avg="
+                          << (rp.calls > 0 ? rp.queue_us / rp.calls : 0)
+                          << " rp_queue_us_max=" << rp.queue_us_max
+                          << " rp_alloc_us_avg="
+                          << (rp.calls > 0 ? rp.alloc_us / rp.calls : 0)
+                          << " rp_alloc_us_max=" << rp.alloc_us_max
+                          << " rp_lock_us_avg="
+                          << (rp.calls > 0 ? rp.lock_us / rp.calls : 0)
+                          << " rp_lock_us_max=" << rp.lock_us_max
+                          << " rp_plan_us_avg="
+                          << (rp.calls > 0 ? rp.plan_us / rp.calls : 0)
+                          << " rp_plan_us_max=" << rp.plan_us_max
+                          << " rp_total_us_avg="
+                          << (rp.calls > 0 ? rp.total_us / rp.calls : 0)
+                          << " rp_total_us_max=" << rp.total_us_max
+                          << " rp_buckets=" << rp.buckets
+                          << " rp_open_us_avg="
+                          << (rp.buckets > 0 ? rp.open_us / rp.buckets : 0)
+                          << " rp_pread_us_avg="
+                          << (rp.buckets > 0 ? rp.pread_us / rp.buckets : 0)
+                          << " rp_merge_us_avg="
+                          << (rp.buckets > 0 ? rp.merge_us / rp.buckets : 0);
             }
         }
     }

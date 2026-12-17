@@ -430,6 +430,150 @@ struct LogSummaryStats {
         window.us_max = bw_us_max.exchange(0, std::memory_order_relaxed);
         return window;
     }
+
+    // ---- offload non-IO phases (client side, fed by
+    // BucketStorageBackend::BatchOffload and WriteBucket) ----
+    // [OFFLOAD-TICK] already has the wall time of the write phase and the
+    // open/writev/sync split of the syscalls. What is left over per bucket is
+    // everything that is *not* the data write: the iovec build, the two master
+    // RPCs (evict notify + offload notify), the metadata file, and the
+    // exclusive-lock commit. Subtracting all of these from bucket_work_us gives
+    // other_us, i.e. the part that is still unattributed (locks/queueing).
+    std::atomic<int64_t> bp_build_us{0};
+    std::atomic<int64_t> bp_meta_us{0};
+    std::atomic<int64_t> bp_evict_rpc_us{0};
+    std::atomic<int64_t> bp_notify_rpc_us{0};
+    std::atomic<int64_t> bp_commit_us{0};
+
+    void RecordOffloadBuild(int64_t us) {
+        bp_build_us.fetch_add(us, std::memory_order_relaxed);
+    }
+    void RecordOffloadMeta(int64_t us) {
+        bp_meta_us.fetch_add(us, std::memory_order_relaxed);
+    }
+    void RecordOffloadEvictRpc(int64_t us) {
+        bp_evict_rpc_us.fetch_add(us, std::memory_order_relaxed);
+    }
+    void RecordOffloadNotifyRpc(int64_t us) {
+        bp_notify_rpc_us.fetch_add(us, std::memory_order_relaxed);
+    }
+    void RecordOffloadCommit(int64_t us) {
+        bp_commit_us.fetch_add(us, std::memory_order_relaxed);
+    }
+
+    struct OffloadPhaseWindow {
+        int64_t build_us = 0;
+        int64_t meta_us = 0;
+        int64_t evict_rpc_us = 0;
+        int64_t notify_rpc_us = 0;
+        int64_t commit_us = 0;
+    };
+
+    OffloadPhaseWindow TakeOffloadPhaseWindow() {
+        OffloadPhaseWindow w;
+        w.build_us = bp_build_us.exchange(0, std::memory_order_relaxed);
+        w.meta_us = bp_meta_us.exchange(0, std::memory_order_relaxed);
+        w.evict_rpc_us =
+            bp_evict_rpc_us.exchange(0, std::memory_order_relaxed);
+        w.notify_rpc_us =
+            bp_notify_rpc_us.exchange(0, std::memory_order_relaxed);
+        w.commit_us = bp_commit_us.exchange(0, std::memory_order_relaxed);
+        return w;
+    }
+
+    // ---- read-path phase window (client side, fed by FileStorage::BatchGet
+    // and BucketStorageBackend::BatchLoad) ----
+    // One store-side Get request (FileStorage::BatchGet) is:
+    //   queue  : waiting in the coro_io pool before BatchGet starts
+    //   alloc  : AllocateBatch (destination slice allocation)
+    //   lock   : waiting for the shared metadata lock (BatchLoad step 1)
+    //   plan   : building the per-bucket read plan under that lock
+    //   io     : per-bucket open + pread + merge memcpy (already in [READ-SUM])
+    //   total  : whole FileStorage::BatchGet
+    // This is the split that answers "SSD read is 1 ms, why does the caller
+    // see 10 ms" without a profiler.
+    std::atomic<int64_t> rp_calls{0};
+    std::atomic<int64_t> rp_queue_us{0};
+    std::atomic<int64_t> rp_queue_us_max{0};
+    std::atomic<int64_t> rp_alloc_us{0};
+    std::atomic<int64_t> rp_alloc_us_max{0};
+    std::atomic<int64_t> rp_lock_us{0};
+    std::atomic<int64_t> rp_lock_us_max{0};
+    std::atomic<int64_t> rp_plan_us{0};
+    std::atomic<int64_t> rp_plan_us_max{0};
+    std::atomic<int64_t> rp_total_us{0};
+    std::atomic<int64_t> rp_total_us_max{0};
+    std::atomic<int64_t> rp_buckets{0};
+    std::atomic<int64_t> rp_open_us{0};
+    std::atomic<int64_t> rp_pread_us{0};
+    std::atomic<int64_t> rp_merge_us{0};
+
+    // Called once per store-side BatchGet (FileStorage::BatchGet).
+    void RecordReadCall(int64_t alloc_us, int64_t total_us) {
+        rp_calls.fetch_add(1, std::memory_order_relaxed);
+        rp_alloc_us.fetch_add(alloc_us, std::memory_order_relaxed);
+        AtomicMax(rp_alloc_us_max, alloc_us);
+        rp_total_us.fetch_add(total_us, std::memory_order_relaxed);
+        AtomicMax(rp_total_us_max, total_us);
+    }
+    // Time spent waiting for the coro_io pool before BatchGet could start.
+    void RecordReadQueue(int64_t us) {
+        rp_queue_us.fetch_add(us, std::memory_order_relaxed);
+        AtomicMax(rp_queue_us_max, us);
+    }
+    // BatchLoad step 1: shared-lock wait, then plan build.
+    void RecordReadPlan(int64_t lock_us, int64_t plan_us) {
+        rp_lock_us.fetch_add(lock_us, std::memory_order_relaxed);
+        AtomicMax(rp_lock_us_max, lock_us);
+        rp_plan_us.fetch_add(plan_us, std::memory_order_relaxed);
+        AtomicMax(rp_plan_us_max, plan_us);
+    }
+    // Per-bucket IO phases (summed over buckets, like read_us_sum).
+    void RecordReadBucketPhase(int64_t open_us, int64_t pread_us,
+                               int64_t merge_us) {
+        rp_buckets.fetch_add(1, std::memory_order_relaxed);
+        rp_open_us.fetch_add(open_us, std::memory_order_relaxed);
+        rp_pread_us.fetch_add(pread_us, std::memory_order_relaxed);
+        rp_merge_us.fetch_add(merge_us, std::memory_order_relaxed);
+    }
+
+    struct ReadPhaseWindow {
+        int64_t calls = 0;
+        int64_t queue_us = 0;
+        int64_t queue_us_max = 0;
+        int64_t alloc_us = 0;
+        int64_t alloc_us_max = 0;
+        int64_t lock_us = 0;
+        int64_t lock_us_max = 0;
+        int64_t plan_us = 0;
+        int64_t plan_us_max = 0;
+        int64_t total_us = 0;
+        int64_t total_us_max = 0;
+        int64_t buckets = 0;
+        int64_t open_us = 0;
+        int64_t pread_us = 0;
+        int64_t merge_us = 0;
+    };
+
+    ReadPhaseWindow TakeReadPhaseWindow() {
+        ReadPhaseWindow w;
+        w.calls = rp_calls.exchange(0, std::memory_order_relaxed);
+        w.queue_us = rp_queue_us.exchange(0, std::memory_order_relaxed);
+        w.queue_us_max = rp_queue_us_max.exchange(0, std::memory_order_relaxed);
+        w.alloc_us = rp_alloc_us.exchange(0, std::memory_order_relaxed);
+        w.alloc_us_max = rp_alloc_us_max.exchange(0, std::memory_order_relaxed);
+        w.lock_us = rp_lock_us.exchange(0, std::memory_order_relaxed);
+        w.lock_us_max = rp_lock_us_max.exchange(0, std::memory_order_relaxed);
+        w.plan_us = rp_plan_us.exchange(0, std::memory_order_relaxed);
+        w.plan_us_max = rp_plan_us_max.exchange(0, std::memory_order_relaxed);
+        w.total_us = rp_total_us.exchange(0, std::memory_order_relaxed);
+        w.total_us_max = rp_total_us_max.exchange(0, std::memory_order_relaxed);
+        w.buckets = rp_buckets.exchange(0, std::memory_order_relaxed);
+        w.open_us = rp_open_us.exchange(0, std::memory_order_relaxed);
+        w.pread_us = rp_pread_us.exchange(0, std::memory_order_relaxed);
+        w.merge_us = rp_merge_us.exchange(0, std::memory_order_relaxed);
+        return w;
+    }
 };
 
 }  // namespace mooncake

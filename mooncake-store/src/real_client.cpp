@@ -28,6 +28,7 @@
 #include "utils.h"
 #include "rpc_types.h"
 #include "file_storage.h"
+#include "log_summary.h"
 #include "device/accelerator_registry.h"
 #include "default_config.h"
 #include "uds_transport.h"
@@ -5659,14 +5660,23 @@ RealClient::batch_get_offload_object(const std::vector<std::string> &keys,
         std::vector<std::string> keys;
         std::vector<int64_t> sizes;
         std::shared_ptr<FileStorage> file_storage;
+        // Time the request entered the store (before the thread-pool hop), so
+        // the pool queueing delay can be separated from the actual SSD read.
+        std::chrono::steady_clock::time_point enqueued_at;
     };
     auto state = std::make_unique<CallState>();
     state->keys = keys;
     state->sizes = sizes;
     state->file_storage = file_storage_;
+    state->enqueued_at = std::chrono::steady_clock::now();
     auto *s = state.get();
-    auto try_result = co_await coro_io::post(
-        [s]() { return s->file_storage->BatchGet(s->keys, s->sizes); });
+    auto try_result = co_await coro_io::post([s]() {
+        LogSummaryStats::Instance().RecordReadQueue(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - s->enqueued_at)
+                .count());
+        return s->file_storage->BatchGet(s->keys, s->sizes);
+    });
     auto result = try_result.value();
     if (!result) {
         LOG(ERROR) << "Batch get offload object failed,err_code = "
