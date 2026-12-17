@@ -5669,27 +5669,53 @@ void MasterService::MaybeEmitPeriodicLogSummaries() {
         }
     }
 
-    LOG(INFO) << "[EVICT-GATE] used=" << used_ratio
-              << " alloc=" << MasterMetricManager::instance().get_allocated_mem_size()
-              << " cap=" << MasterMetricManager::instance().get_total_mem_capacity()
-              << " seg_cnt=" << seg_cnt << " seg_used_min=" << seg_min
-              << " seg_used_max=" << seg_max
-              << " watermark=" << eviction_high_watermark_ratio_
-              << " evict_ratio=" << eviction_ratio_
-              << " need_evict=" << need_mem_eviction_.load()
-              << " force_evict=" << offload_force_evict_
-              << " offload_on_evict=" << offload_on_evict_
-              << " q_limit=" << offloading_queue_limit_;
+    // [EVICT-GATE] is emitted every 3rd tick: its inputs only move when the
+    // workload or the watermark changes, and it was the single noisiest line
+    // (one per 5 s even when completely idle). The other summaries below keep
+    // the full cadence.
+    static int64_t gate_tick = 0;
+    if (gate_tick++ % 3 == 0) {
+        LOG(INFO) << "[EVICT-GATE] used=" << used_ratio
+                  << " alloc=" << MasterMetricManager::instance().get_allocated_mem_size()
+                  << " cap=" << MasterMetricManager::instance().get_total_mem_capacity()
+                  << " seg_cnt=" << seg_cnt << " seg_used_min=" << seg_min
+                  << " seg_used_max=" << seg_max
+                  << " watermark=" << eviction_high_watermark_ratio_
+                  << " evict_ratio=" << eviction_ratio_
+                  << " need_evict=" << need_mem_eviction_.load()
+                  << " force_evict=" << offload_force_evict_
+                  << " offload_on_evict=" << offload_on_evict_
+                  << " q_limit=" << offloading_queue_limit_;
+    }
 
     // Allocation window. Skipped when idle so a quiet master stays quiet; the
     // gate line above still ticks, so a gap in this line means "no allocation".
     const auto alloc_window = LogSummaryStats::Instance().TakeAllocWindow();
     if (alloc_window.ok > 0 || alloc_window.fail > 0) {
+        // Why allocation failed, so [ALLOC-SUM] answers the question without a
+        // second query: an empty pool (free_min ~ 0) is a capacity problem,
+        // while "there is room but not one contiguous run big enough" is a
+        // fragmentation problem with a completely different fix.
+        const char* alloc_fail_class = "none";
+        if (alloc_window.fail > 0) {
+            if (alloc_window.has_free_sample &&
+                alloc_window.free_min < (1 << 20)) {
+                alloc_fail_class = "pool_full";
+            } else if (alloc_window.has_free_sample &&
+                       alloc_window.largest_max < alloc_window.fail_req_max) {
+                alloc_fail_class = "fragmented";
+            } else {
+                alloc_fail_class = "quota_or_burst";
+            }
+        }
         LOG(INFO) << "[ALLOC-SUM] ok=" << alloc_window.ok
                   << " fail=" << alloc_window.fail
                   << " ok_bytes=" << byte_size_to_string(alloc_window.ok_bytes)
                   << " fail_bytes="
                   << byte_size_to_string(alloc_window.fail_bytes)
+                  << " fail_req_max="
+                  << byte_size_to_string(alloc_window.fail_req_max)
+                  << " fail_class=" << alloc_fail_class
                   << " free_min="
                   << (alloc_window.has_free_sample
                           ? byte_size_to_string(alloc_window.free_min)
@@ -5714,7 +5740,127 @@ void MasterService::MaybeEmitPeriodicLogSummaries() {
                   << " offload_queued=" << evict_window.queued
                   << " push_skip=" << evict_window.push_skip
                   << " force_drop=" << evict_window.force_drop
-                  << " offload_expired=" << evict_window.offload_expired;
+                  << " offload_expired=" << evict_window.offload_expired
+                  << " released_discarded="
+                  << evict_window.released_discarded;
+        // A task that expired while it was queued means the key never got its
+        // disk copy: it stays in DRAM until it is evicted, and then it is gone.
+        // Silent (no per-key log) so it has to be surfaced here.
+        if (evict_window.offload_expired > 0) {
+            LOG(WARNING)
+                << "[OFFLOAD-EXPIRED] n=" << evict_window.offload_expired
+                << " offload task(s) expired in this window; the write path is "
+                   "behind and those keys have no disk copy";
+        }
+    }
+
+    // Get outcome breakdown: the line that separates the three cases a dropped
+    // hit rate can mean -- served from DRAM (RDMA, microseconds), served from
+    // SSD (a *slow* hit: one disk read, milliseconds to seconds), or not found
+    // at all (the client has to recompute). MasterMetricManager keeps lifetime
+    // counters, so they are differenced per window here.
+    {
+        static int64_t last_mem_hit = 0;
+        static int64_t last_file_hit = 0;
+        static int64_t last_valid = 0;
+        static int64_t last_total = 0;
+        static int64_t last_mem_hit_bytes = 0;
+        static int64_t last_file_hit_bytes = 0;
+        auto& metrics = MasterMetricManager::instance();
+        const int64_t mem_hit = metrics.get_mem_cache_hit_nums();
+        const int64_t file_hit = metrics.get_file_cache_hit_nums();
+        const int64_t valid = metrics.get_valid_get_nums();
+        const int64_t total = metrics.get_total_get_nums();
+        const int64_t mem_hit_bytes = metrics.get_mem_cache_hit_bytes();
+        const int64_t file_hit_bytes = metrics.get_file_cache_hit_bytes();
+        const int64_t d_mem = mem_hit - last_mem_hit;
+        const int64_t d_file = file_hit - last_file_hit;
+        const int64_t d_valid = valid - last_valid;
+        const int64_t d_total = total - last_total;
+        const int64_t d_mem_bytes = mem_hit_bytes - last_mem_hit_bytes;
+        const int64_t d_file_bytes = file_hit_bytes - last_file_hit_bytes;
+        last_mem_hit = mem_hit;
+        last_file_hit = file_hit;
+        last_valid = valid;
+        last_total = total;
+        last_mem_hit_bytes = mem_hit_bytes;
+        last_file_hit_bytes = file_hit_bytes;
+        // A Get can also be satisfied by a non-local replica (NoF, remote
+        // disk); those bump neither mem_hit nor file_hit, so keep the remainder
+        // as its own field instead of folding it into "miss".
+        const int64_t other_hit = d_valid - d_mem - d_file;
+        const int64_t not_found = d_total - d_valid;
+        const auto rate = [](int64_t part, int64_t whole) {
+            return whole > 0 ? static_cast<double>(part) /
+                                   static_cast<double>(whole)
+                             : 0.0;
+        };
+        // Skipped while idle, like [ALLOC-SUM]: the counters are cumulative, so
+        // a skipped window simply widens the next one instead of losing data.
+        // (No early return here: the remaining summaries still have to run.)
+        if (d_total > 0 || d_valid > 0 || d_mem > 0 || d_file > 0) {
+            LOG(INFO) << "[GET-SUM] reqs=" << d_total << " valid=" << d_valid
+                      << " mem_hit=" << d_mem << " file_hit=" << d_file
+                      << " other_hit=" << other_hit
+                      << " not_found=" << not_found << " mem_hit_bytes="
+                      << byte_size_to_string(d_mem_bytes > 0
+                                                 ? static_cast<uint64_t>(
+                                                       d_mem_bytes)
+                                                 : 0)
+                      << " file_hit_bytes="
+                      << byte_size_to_string(d_file_bytes > 0
+                                                 ? static_cast<uint64_t>(
+                                                       d_file_bytes)
+                                                 : 0)
+                      << " mem_rate=" << rate(d_mem, d_total)
+                      << " file_rate=" << rate(d_file, d_total)
+                      << " hit_rate=" << rate(d_valid, d_total);
+        }
+    }
+
+    // Capacity / residence-time snapshot. W_dram is how long a key allocated
+    // right now can expect to stay in DRAM at the current allocation rate, i.e.
+    // the boundary between a fast (DRAM) hit and a slow (SSD) hit. The matching
+    // SSD side is [SSD-EVICT] horizon_s on the store, so
+    // W_total = W_dram_s + horizon_s. Snapshot, not a window: one line a minute
+    // is enough for a quantity that moves on the scale of the eviction cycle.
+    static int64_t cap_tick = 0;
+    if (++cap_tick % 12 == 0) {
+        const int64_t dram_cap =
+            MasterMetricManager::instance().get_total_mem_capacity();
+        const int64_t dram_used =
+            MasterMetricManager::instance().get_allocated_mem_size();
+        const int64_t ssd_used =
+            MasterMetricManager::instance().get_allocated_file_size();
+        const int64_t ssd_quota =
+            MasterMetricManager::instance().get_total_file_capacity();
+        const int64_t elapsed_ms = now_ms - last_ms;
+        const double window_s =
+            elapsed_ms > 0 ? static_cast<double>(elapsed_ms) / 1000.0 : 0.0;
+        const double alloc_bps =
+            window_s > 0.0
+                ? static_cast<double>(alloc_window.ok_bytes) / window_s
+                : 0.0;
+        const bool ssd_quota_known =
+            ssd_quota > 0 && ssd_quota < (int64_t{1} << 60);
+        LOG(INFO) << "[CAP-SUM] window_ms=" << elapsed_ms
+                  << " dram_cap=" << byte_size_to_string(dram_cap)
+                  << " dram_used=" << byte_size_to_string(dram_used)
+                  << " dram_used_ratio="
+                  << (dram_cap > 0
+                          ? static_cast<double>(dram_used) /
+                                static_cast<double>(dram_cap)
+                          : 0.0)
+                  << " ssd_used=" << byte_size_to_string(ssd_used)
+                  << " ssd_quota="
+                  << (ssd_quota_known
+                          ? byte_size_to_string(ssd_quota)
+                          : std::string("n/a"))
+                  << " alloc_bps=" << static_cast<int64_t>(alloc_bps)
+                  << " W_dram_s="
+                  << (alloc_bps > 0.0
+                          ? static_cast<double>(dram_used) / alloc_bps
+                          : 0.0);
     }
 
     // Offload backlog: keys already queued for offload (hence pinned, hence not
@@ -5783,6 +5929,35 @@ void MasterService::MaybeEmitPeriodicLogSummaries() {
               << " promo_depth=" << promo_depth
               << " promo_depth_max=" << promo_depth_max
               << " offload_disabled_clients=" << disabled_clients;
+
+    // Mode guard: with offload_on_evict=true the offload queue is whatever the
+    // last eviction cycle produced, so `pinned` is bounded by the cycle size.
+    // With offload_on_evict=false it is the live put rate instead, and a write
+    // path that cannot keep up shows up as DRAM slowly filling with in-flight
+    // objects rather than as an immediate error -- so surface it while there is
+    // still headroom.
+    {
+        static int64_t pinned_high_windows = 0;
+        const int64_t usable_dram = static_cast<int64_t>(
+            static_cast<double>(
+                MasterMetricManager::instance().get_total_mem_capacity()) *
+            eviction_high_watermark_ratio_);
+        if (usable_dram > 0 && pinned_bytes > usable_dram / 7) {
+            if (++pinned_high_windows >= 3) {
+                LOG(WARNING)
+                    << "[OFFLOAD-PINNED] pinned="
+                    << byte_size_to_string(static_cast<uint64_t>(pinned_bytes))
+                    << " has stayed above 15% of the usable DRAM pool ("
+                    << byte_size_to_string(static_cast<uint64_t>(usable_dram))
+                    << ") for " << pinned_high_windows
+                    << " consecutive windows; the offload write path may be "
+                       "falling behind the put rate";
+                pinned_high_windows = 0;
+            }
+        } else {
+            pinned_high_windows = 0;
+        }
+    }
 
     // Promotion window: the admission gates, per window. This is the line that
     // answers "is promotion keeping up, and which gate is the limiter".
@@ -7982,7 +8157,8 @@ void MasterService::BatchEvict(double evict_ratio_target,
     LogSummaryStats::Instance().RecordEviction(
         evicted_count, static_cast<int64_t>(total_freed_size),
         offload_deferred_count, offload_push_failed_skipped,
-        offload_cap_forced_count + offload_push_failed_forced);
+        offload_cap_forced_count + offload_push_failed_forced,
+        static_cast<int64_t>(released_discarded_cnt));
     if (offload_on_evict_ && evicted_count == 0 && offload_deferred_count > 0) {
         LOG(WARNING) << "[EVICT] No memory freed this cycle; "
                      << offload_deferred_count
