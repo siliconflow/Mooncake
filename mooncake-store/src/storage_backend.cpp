@@ -2437,8 +2437,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         // Flush bucket data to stable storage before writing metadata.
         // This prevents a crash from leaving valid metadata pointing at
         // incomplete data (write-ordering durability guarantee).
+        const auto phase_sync_start = std::chrono::steady_clock::now();
         auto sync_result = uring_file->datasync();
-        sync_us = us_since(phase_write_start);
+        sync_us = us_since(phase_sync_start);
         if (!sync_result) {
             LOG(ERROR) << "datasync failed for bucket: " << bucket_id;
             return tl::make_unexpected(ErrorCode::FILE_WRITE_FAIL);
@@ -2474,8 +2475,9 @@ tl::expected<void, ErrorCode> BucketStorageBackend::WriteBucket(
         // may race with in-progress writeback and see partial data at
         // 4096 boundaries — matching the "uring read short of data" pattern
         // observed in stage-4 SSD-offload tests.
+        const auto phase_sync_start = std::chrono::steady_clock::now();
         auto sync_result = file->datasync();
-        sync_us = us_since(phase_write_start);
+        sync_us = us_since(phase_sync_start);
         if (!sync_result) {
             LOG(ERROR) << "datasync failed for bucket: " << bucket_id
                        << ", error: " << sync_result.error();
