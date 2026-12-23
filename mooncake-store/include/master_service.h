@@ -1524,6 +1524,17 @@ class MasterService {
      */
     void TryPushPromotionQueue(const ObjectIdentity& object_id);
 
+    // Drop the holder client's queued promotion_objects entry for one key.
+    // Best-effort and idempotent: the entry may already have been handed out by
+    // PromotionObjectHeartbeat. Every path that destroys a PromotionTask must
+    // call this, otherwise the per-client map leaks one entry per task (the
+    // 12-15 logs showed promo_depth=76k against in_flight=50k, and the stale
+    // entries kept consuming PromotionObjectHeartbeat's pull budget).
+    void ErasePromotionQueueEntry(const UUID& client_id,
+                                  const std::string& tenant_id,
+                                  const std::string& user_key)
+        NO_THREAD_SAFETY_ANALYSIS;
+
     // Erase any in-flight PromotionTask for `key`, abort any staged promotion
     // quota reservation, and decrement the cluster-wide in-flight counter. Safe
     // no-op if no task exists.
