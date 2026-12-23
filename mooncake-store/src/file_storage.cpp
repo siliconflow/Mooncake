@@ -334,12 +334,29 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
     }
 
     heartbeat_running_.store(true);
-    heartbeat_thread_ = std::thread([this]() {
+    // MOONCAKE_OFFLOAD_HEARTBEAT_DRAIN=1 (default): when a heartbeat actually
+    // delivered offload work, the master's per-client queue may still hold more
+    // (it hands out the whole map each round), so go straight into the next
+    // round instead of paying a full idle interval per batch. The idle interval
+    // is still exactly `heartbeat_interval_seconds`, so the steady-state RPC
+    // cadence is unchanged when there is nothing to do.
+    //
+    // Safe because OffloadObjectHeartbeat already removed those tasks from the
+    // master's queue: the client is the only possible writer of that batch, and
+    // an extra round merely discovers "nothing more" before falling back to the
+    // normal sleep. Set to 0 to restore the always-sleep behaviour.
+    const bool heartbeat_drain_when_busy =
+        GetEnvOr<int64_t>("MOONCAKE_OFFLOAD_HEARTBEAT_DRAIN", 1) != 0;
+    heartbeat_thread_ = std::thread([this, heartbeat_drain_when_busy]() {
         LOG(INFO) << "Starting periodic task with interval: "
                   << config_.heartbeat_interval_seconds
-                  << "s, running is: " << heartbeat_running_.load();
+                  << "s, running is: " << heartbeat_running_.load()
+                  << ", drain_when_busy=" << heartbeat_drain_when_busy;
         while (heartbeat_running_.load()) {
             Heartbeat();
+            if (heartbeat_drain_when_busy && last_heartbeat_had_work_) {
+                continue;
+            }
             std::this_thread::sleep_for(
                 std::chrono::seconds(config_.heartbeat_interval_seconds));
         }
@@ -971,6 +988,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
 
     std::vector<OffloadTaskItem>
         offloading_objects;  // Objects selected for offloading
+    // Drives the drain-when-busy loop in the heartbeat thread; only ever read
+    // and written by that thread.
+    last_heartbeat_had_work_ = false;
 
     // [HB-SUM] phase timing. The heartbeat loop is: this function + a fixed
     // sleep(heartbeat_interval_seconds). Measuring each phase here is the only
@@ -1086,6 +1106,9 @@ tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
 
         VLOG(1) << "Completed heartbeat with offloaded objects count: "
                 << offloading_objects.size();
+        // Only after the batch was persisted: if the write path failed we fall
+        // back to the normal cadence instead of spinning on a broken disk.
+        last_heartbeat_had_work_ = true;
     } else {
         ++hb_pending_.empty_heartbeats;
     }

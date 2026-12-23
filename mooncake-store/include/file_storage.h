@@ -221,6 +221,11 @@ class FileStorage {
 
     mutable Mutex offloading_mutex_;
     bool GUARDED_BY(offloading_mutex_) enable_offloading_;
+    // Set by Heartbeat() and read by the heartbeat thread loop (same thread):
+    // true when the last round delivered an offload batch that was persisted
+    // successfully, so the loop may skip the idle sleep. See
+    // MOONCAKE_OFFLOAD_HEARTBEAT_DRAIN.
+    bool last_heartbeat_had_work_{false};
     std::atomic<bool> heartbeat_running_;
     std::thread heartbeat_thread_;
     std::atomic<bool> client_buffer_gc_running_;
