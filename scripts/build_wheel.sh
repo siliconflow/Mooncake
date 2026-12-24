@@ -621,6 +621,24 @@ if [ "$INCLUDE_STORE_RS" = "1" ]; then
     fi
 fi
 
+# Optional: append a local version segment (e.g. commit id) to the wheel
+# version, producing a PEP 440 local version like 0.3.14+0.3.14.623.gabcdef.
+# Set MOONCAKE_WHEEL_VERSION_SUFFIX=0.3.14.623.gabcdef to enable. Disabled by
+# default. The Docker image build derives it from `git describe --tags`.
+# The EXIT trap above restores pyproject.toml from pyproject.toml.backup (which
+# a build variant may already have created); create the backup here when no
+# variant did, so the stamped version never leaks into the working tree.
+if [ -n "${MOONCAKE_WHEEL_VERSION_SUFFIX}" ]; then
+    CURRENT_VERSION=$(python${PYTHON_VERSION} -c "import tomllib; print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])" 2>/dev/null \
+        || grep -m1 '^version' pyproject.toml | sed 's/version *= *"\(.*\)"/\1/')
+    NEW_VERSION="${CURRENT_VERSION}+${MOONCAKE_WHEEL_VERSION_SUFFIX}"
+    echo "Stamping wheel version: ${CURRENT_VERSION} -> ${NEW_VERSION}"
+    if [ ! -f pyproject.toml.backup ]; then
+        cp pyproject.toml pyproject.toml.backup
+    fi
+    sed -i "s/^version = \"${CURRENT_VERSION}\"/version = \"${NEW_VERSION}\"/" pyproject.toml
+fi
+
 echo "Cleaning up previous build artifacts..."
 rm -rf ${OUTPUT_DIR}/
 mkdir -p ${OUTPUT_DIR}

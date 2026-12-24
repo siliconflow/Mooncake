@@ -14,21 +14,52 @@ ARG MOONCAKE_DEPS_DIR=/opt/mooncake-deps
 ARG TORCH_WHEEL_DIR=${MOONCAKE_DEPS_DIR}/torch-wheels
 ARG PYTHON_WHEEL_DIR=${MOONCAKE_DEPS_DIR}/python-wheels
 ARG PYBIND11_SUBMODULE_PATH=extern/pybind11
+# ==== SiliconFlow fork build knobs (defaults keep upstream behavior) ====
+# Registry mirror prefix for the CUDA base images on restricted networks,
+# e.g. CUDA_IMAGE_PREFIX="dk.sc4.ai:10443/". Empty keeps the public images.
+ARG CUDA_IMAGE_PREFIX=""
+# PyPI index reachable from the build network. Passed to pip in every stage
+# that downloads Python packages (get-pip bootstrap, torch/dependency
+# prefetch, runtime dependency install), e.g.
+# PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ARG PIP_INDEX_URL=https://pypi.org/simple
+# Go module proxy for the etcd module prefetch (go-deps stage) on networks
+# where proxy.golang.org is unreachable, e.g. GO_PROXY=https://goproxy.cn,direct
+# and GO_SUMDB=sum.golang.google.cn. Empty keeps Go's defaults.
+ARG GO_PROXY=""
+ARG GO_SUMDB=""
+# 1 = upstream default image profile (torch + EP + PG prebuild). 0 = store /
+# TransferEngine-only image: no torch, no EP/PG extensions (much smaller
+# builder and runtime images; wheel keeps store/TENT/conductor).
+ARG BUILD_WITH_EP=1
+# 1 = build the TENT runtime into the wheel/image. Runtime behavior stays on
+# the classic engine unless a process opts in via MC_USE_TENT=1; built-in
+# TENT ships the capability for consumers (crossing) that require it.
+ARG USE_TENT=0
+# PEP 440 local-version segment stamped onto the wheel version (see
+# MOONCAKE_WHEEL_VERSION_SUFFIX in scripts/build_wheel.sh), e.g.
+# "0.3.14.623.gabcdef" derived from `git describe --tags` on the host.
+ARG MOONCAKE_WHEEL_VERSION_SUFFIX=""
 
-FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS system-deps
+FROM ${CUDA_IMAGE_PREFIX}nvidia/cuda:${CUDA_VERSION}-devel-ubuntu${UBUNTU_VERSION} AS system-deps
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    PIP_INDEX_URL=${PIP_INDEX_URL}
 
 ARG PYTHON_VERSION
 ARG PYPA_INDEX_URL
+ARG PIP_INDEX_URL
 ARG WITH_KVCS=0
 ARG KVCS_VERSION=0.6.0
 ENV PYTHON_VERSION=${PYTHON_VERSION}
 
-# Install base build utilities and the requested Python version via deadsnakes PPA
-RUN kvcs_build_packages=""; \
+# Install base build utilities and the requested Python version via deadsnakes PPA.
+# chmod 1777 /tmp works around rootless container runtimes (e.g. nerdctl
+# rootless + BuildKit) where /tmp is created non-sticky and breaks apt.
+RUN chmod 1777 /tmp && \
+    kvcs_build_packages=""; \
     if [ "${WITH_KVCS}" = "1" ]; then \
         kvcs_build_packages="libkvcs-dev=${KVCS_VERSION}"; \
     fi; \
@@ -78,12 +109,20 @@ ENV GOMODCACHE=${MOONCAKE_DEPS_DIR}/go-mod-cache \
 
 FROM system-deps AS torch-wheels
 ARG TORCH_VERSION
+ARG BUILD_WITH_EP
 # Download the exact Torch wheel once for reuse in the builder and runtime.
-RUN python${PYTHON_VERSION} -m pip download --only-binary=:all: \
-    --dest "$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
+# Torch is only needed by the EP/PG (torch-extension) image profile.
+RUN if [ "${BUILD_WITH_EP}" = "1" ]; then \
+        python${PYTHON_VERSION} -m pip download --only-binary=:all: \
+            --dest "$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"; \
+    else \
+        mkdir -p "$TORCH_WHEEL_DIR"; \
+        echo "BUILD_WITH_EP=0: skipping the Torch wheel download"; \
+    fi
 
 FROM system-deps AS python-wheels
 ARG TORCH_VERSION
+ARG BUILD_WITH_EP
 # Generate Docker-only requirements, including nanobind's pinned CMake version.
 COPY mooncake-wheel/pyproject.toml /tmp/mooncake-pyproject.toml
 COPY mooncake-integration/CMakeLists.txt /tmp/mooncake-integration-CMakeLists.txt
@@ -111,20 +150,32 @@ PYTHON
 COPY scripts/conductor-wheel-api-requirements.txt scripts/conductor-wheel-e2e-requirements.txt /tmp/
 # Resolve Torch and Mooncake runtime requirements together. Seed the download
 # directory with links so pip can reuse Torch wheels without copying them.
+# Torch itself is only prefetched for the EP/PG profile (BUILD_WITH_EP=1).
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip wheel --wheel-dir "$PYTHON_WHEEL_DIR/build" \
         -r /tmp/build-requirements.txt -r /tmp/conductor-wheel-e2e-requirements.txt && \
     mkdir -p "$PYTHON_WHEEL_DIR/runtime" && \
-    ln -s "$TORCH_WHEEL_DIR"/*.whl "$PYTHON_WHEEL_DIR/runtime/" && \
-    python${PYTHON_VERSION} -m pip download --only-binary=:all: --find-links="$TORCH_WHEEL_DIR" \
-        --dest "$PYTHON_WHEEL_DIR/runtime" -r /tmp/runtime-requirements.txt "torch==${TORCH_VERSION}" && \
+    if [ "${BUILD_WITH_EP}" = "1" ]; then \
+        ln -s "$TORCH_WHEEL_DIR"/*.whl "$PYTHON_WHEEL_DIR/runtime/" && \
+        python${PYTHON_VERSION} -m pip download --only-binary=:all: --find-links="$TORCH_WHEEL_DIR" \
+            --dest "$PYTHON_WHEEL_DIR/runtime" -r /tmp/runtime-requirements.txt "torch==${TORCH_VERSION}"; \
+    else \
+        python${PYTHON_VERSION} -m pip download --only-binary=:all: \
+            --dest "$PYTHON_WHEEL_DIR/runtime" -r /tmp/runtime-requirements.txt; \
+    fi && \
     find "$PYTHON_WHEEL_DIR/runtime" -type l -delete && \
     cp /tmp/build-requirements.txt /tmp/runtime-requirements.txt "$PYTHON_WHEEL_DIR/"
 
 FROM system-deps AS go-deps
+ARG GO_PROXY
+ARG GO_SUMDB
 COPY mooncake-common/etcd/go.mod mooncake-common/etcd/go.sum /tmp/etcd/
 # Cache Go modules from their manifests, independently of source changes.
-RUN cd /tmp/etcd && go mod download
+# GO_PROXY/GO_SUMDB override the module proxy and checksum database on
+# restricted networks where proxy.golang.org / sum.golang.org are unreachable.
+RUN if [ -n "${GO_PROXY}" ]; then export GOPROXY="${GO_PROXY}"; fi && \
+    if [ -n "${GO_SUMDB}" ]; then export GOSUMDB="${GO_SUMDB}"; fi && \
+    cd /tmp/etcd && go mod download
 
 FROM system-deps AS boost-deps
 ARG GH_MIRROR
@@ -160,16 +211,20 @@ RUN if ! printf '%s\n' "$PYBIND11_COMMIT" | grep -Exq '[0-9a-f]{40}'; then \
 
 FROM system-deps AS source
 ARG TORCH_VERSION
+ARG BUILD_WITH_EP
 # Install the cached Torch wheel independently of Mooncake source changes.
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
-    python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
+    if [ "${BUILD_WITH_EP}" = "1" ]; then \
+        python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"; \
+    fi
 # Install the remaining Python dependencies from prefetched wheels, offline.
 RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     --mount=type=bind,from=python-wheels,source=${PYTHON_WHEEL_DIR},target=${PYTHON_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/build" \
         -r "$PYTHON_WHEEL_DIR/build-requirements.txt" && \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$PYTHON_WHEEL_DIR/runtime" \
-        --find-links="$TORCH_WHEEL_DIR" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" "torch==${TORCH_VERSION}"
+        --find-links="$TORCH_WHEEL_DIR" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" \
+        $( [ "${BUILD_WITH_EP}" = "1" ] && echo "torch==${TORCH_VERSION}" )
 ARG PYBIND11_SUBMODULE_PATH
 COPY --from=pybind11-deps ${PYBIND11_DIR} ./${PYBIND11_SUBMODULE_PATH}
 ###############################################################################
@@ -187,6 +242,10 @@ ARG ENABLE_DEBUG_SYMBOLS=ON
 ARG TORCH_CUDA_ARCH_LIST="8.0;9.0;10.3"
 ARG CLEAN_BUILD_ARTIFACTS=0
 ARG BUILD_JOBS=2
+ARG CUDA_VERSION
+ARG BUILD_WITH_EP
+ARG USE_TENT
+ARG MOONCAKE_WHEEL_VERSION_SUFFIX
 ENV TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST} \
     MAX_JOBS=${BUILD_JOBS} \
     GOPROXY=off \
@@ -213,7 +272,9 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
         -DUSE_HTTP=ON \
         -DUSE_ETCD=ON \
         -DUSE_CUDA=ON \
-        -DWITH_EP=ON \
+        -DWITH_EP=$( [ "${BUILD_WITH_EP}" = "1" ] && echo ON || echo OFF ) \
+        -DUSE_TENT=$( [ "${USE_TENT}" = "1" ] && echo ON || echo OFF ) \
+        -DTENT_METRICS_ENABLED=$( [ "${USE_TENT}" = "1" ] && echo ON || echo OFF ) \
         -DWITH_CONDUCTOR=ON \
         -DSTORE_USE_ETCD=ON \
         -DBOOST_ARCHIVE="$BOOST_ARCHIVE" \
@@ -229,10 +290,16 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/ && \
     cd "$MOONCAKE_WORK_DIR" && \
     if [ "${CLEAN_BUILD_ARTIFACTS}" = "1" ]; then go clean -cache; fi && \
-    FREE_BUILD_DIR="${CLEAN_BUILD_ARTIFACTS}" OUTPUT_DIR=dist ./scripts/build_wheel.sh && \
+    FREE_BUILD_DIR="${CLEAN_BUILD_ARTIFACTS}" \
+    OUTPUT_DIR=dist \
+    MOONCAKE_WHEEL_VERSION_SUFFIX="${MOONCAKE_WHEEL_VERSION_SUFFIX}" \
+    ./scripts/build_wheel.sh && \
     if [ "${CLEAN_BUILD_ARTIFACTS}" = "1" ]; then rm -rf mooncake-wheel/build; fi && \
-    python${PYTHON_VERSION} -m pip install mooncake-wheel/dist/*.whl && \
-    python${PYTHON_VERSION} -m mooncake.pg --prebuild
+    if [ "${BUILD_WITH_EP}" = "1" ]; then \
+        python${PYTHON_VERSION} -m pip install mooncake-wheel/dist/*.whl && \
+        python${PYTHON_VERSION} -m mooncake.pg --prebuild; \
+    fi && \
+    mkdir -p /root/.cache/mooncake/pg_jit
 
 # Verify that the installed wheel really links the KVCS library. auditwheel
 # renames bundled libraries, so match the generic libkvcs prefix.
@@ -242,9 +309,22 @@ RUN if [ "${WITH_KVCS}" = "1" ]; then \
     fi
 
 ###############################################################################
+# Stage 2.5: export the built wheels to the host filesystem.
+#
+# Consumed by scripts/build_wheel_and_upload.sh via
+#   docker build --target wheel-export --output type=local,dest=dist
+# This streams the wheel out through BuildKit without running a container,
+# which is required under rootless nerdctl where `cp` from a stopped container
+# (docker create) is unsupported.
+###############################################################################
+FROM scratch AS wheel-export
+ARG MOONCAKE_WORK_DIR
+COPY --from=builder ${MOONCAKE_WORK_DIR}/mooncake-wheel/dist/. /
+
+###############################################################################
 # Stage 3: install runtime dependencies, the wheel, and the prebuilt PG adapter
 ###############################################################################
-FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
+FROM ${CUDA_IMAGE_PREFIX}nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu${UBUNTU_VERSION} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
@@ -253,12 +333,18 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # Use the same Python and pip bootstrap defaults as the builder.
 ARG PYTHON_VERSION
 ARG PYPA_INDEX_URL
+ARG PIP_INDEX_URL
+ARG BUILD_WITH_EP
 ARG WITH_KVCS=0
 ARG KVCS_VERSION=0.6.0
-ENV PYTHON_VERSION=${PYTHON_VERSION}
+ENV PYTHON_VERSION=${PYTHON_VERSION} \
+    PIP_INDEX_URL=${PIP_INDEX_URL}
 
-# Install runtime dependencies and the requested Python version
-RUN kvcs_runtime_packages=""; \
+# Install runtime dependencies and the requested Python version.
+# chmod 1777 /tmp works around rootless container runtimes (e.g. nerdctl
+# rootless + BuildKit) where /tmp is created non-sticky and breaks apt.
+RUN chmod 1777 /tmp && \
+    kvcs_runtime_packages=""; \
     if [ "${WITH_KVCS}" = "1" ]; then \
         kvcs_runtime_packages="libkvcs=${KVCS_VERSION}"; \
     fi; \
@@ -274,7 +360,9 @@ RUN kvcs_runtime_packages=""; \
         libnuma1 \
         liburing2 \
         libyaml-0-2 \
-        libcurl4 && \
+        libcurl4 \
+        libgflags2.2 \
+        libunwind8 && \
     if [ "${WITH_KVCS}" = "1" ]; then \
         install -d -m 0755 /etc/apt/keyrings; \
         curl -fsSL https://kvcachestore.oss-cn-hangzhou.aliyuncs.com/gpg/kvcachestore-release.asc \
@@ -298,13 +386,17 @@ ARG PYTHON_WHEEL_DIR
 ARG TORCH_VERSION
 
 # Keep the Torch installation cached across Mooncake metadata changes.
+# Torch is only part of the EP/PG image profile.
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
-    python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"
+    if [ "${BUILD_WITH_EP}" = "1" ]; then \
+        python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" "torch==${TORCH_VERSION}"; \
+    fi
 # Install the remaining runtime dependencies from prefetched wheels, offline.
 RUN --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR},target=${TORCH_WHEEL_DIR} \
     --mount=type=bind,from=python-wheels,source=${PYTHON_WHEEL_DIR},target=${PYTHON_WHEEL_DIR} \
     python${PYTHON_VERSION} -m pip install --no-index --find-links="$TORCH_WHEEL_DIR" \
-        --find-links="$PYTHON_WHEEL_DIR/runtime" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" "torch==${TORCH_VERSION}"
+        --find-links="$PYTHON_WHEEL_DIR/runtime" -r "$PYTHON_WHEEL_DIR/runtime-requirements.txt" \
+        $( [ "${BUILD_WITH_EP}" = "1" ] && echo "torch==${TORCH_VERSION}" )
 
 # Copy wheels produced in builder stage and install them via pip
 ARG MOONCAKE_WORK_DIR
