@@ -100,7 +100,10 @@ PYBIND11_COMMIT="$(git rev-parse HEAD:extern/pybind11)"
 GIT_DESCRIBE="$(git describe --tags --always --match 'v*' 2>/dev/null || git rev-parse --short HEAD)"
 PY_SHORT="py$(echo ${PYTHON_VERSION} | tr -d .)"
 CU_SHORT="cu$(echo ${CUDA_VERSION} | cut -d. -f1-2 | tr -d .)"
-WHEEL_VERSION_SUFFIX="$(echo "${GIT_DESCRIBE}" | sed 's/^v//; s/-/./g').${CU_SHORT}"
+# The cuXXX segment is intentionally absent from the wheel version suffix:
+# the wheel package name already encodes the CUDA variant
+# (mooncake-transfer-engine-cuda13 for CUDA >= 13 builds).
+WHEEL_VERSION_SUFFIX="$(echo "${GIT_DESCRIBE}" | sed 's/^v//; s/-/./g')"
 IMAGE_TAG="${GIT_DESCRIBE}-${PY_SHORT}-${CU_SHORT}"
 SHORT_COMMIT="$(git rev-parse --short HEAD)"
 

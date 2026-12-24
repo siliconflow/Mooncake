@@ -7,10 +7,12 @@
 # streams the produced wheel straight to OUTPUT_DIR via BuildKit `--output`
 # (no container is run), then uploads it to OSS under a per-build date dir.
 #
-# The wheel version is stamped with the git-describe info + CUDA variant as a
-# PEP 440 local version suffix (MOONCAKE_WHEEL_VERSION_SUFFIX, see
-# scripts/build_docker_image.sh), so each build is identifiable by commit
-# and CUDA variant.
+# The wheel version is stamped with the git-describe info as a PEP 440 local
+# version suffix (MOONCAKE_WHEEL_VERSION_SUFFIX, see
+# scripts/build_docker_image.sh), so each build is identifiable by commit.
+# The CUDA variant is not part of the suffix: the wheel package name already
+# encodes it (mooncake-transfer-engine-cuda13 for CUDA >= 13 builds), so the
+# OSS upload path doesn't repeat it either.
 #
 # Applies the same SiliconFlow build profile as build_docker_image.sh
 # (registry/PyPI/Go mirrors, BUILD_WITH_EP=0, USE_TENT=1 defaults).
@@ -79,9 +81,7 @@ PYBIND11_COMMIT="$(git rev-parse HEAD:extern/pybind11)"
 
 # ---- Wheel version suffix from git describe --tags --------------------------
 GIT_DESCRIBE="$(git describe --tags --always --match 'v*' 2>/dev/null || git rev-parse --short HEAD)"
-PY_SHORT="py$(echo ${PYTHON_VERSION} | tr -d .)"
-CU_SHORT="cu$(echo ${CUDA_VERSION} | cut -d. -f1-2 | tr -d .)"
-WHEEL_VERSION_SUFFIX="$(echo "${GIT_DESCRIBE}" | sed 's/^v//; s/-/./g').${CU_SHORT}"
+WHEEL_VERSION_SUFFIX="$(echo "${GIT_DESCRIBE}" | sed 's/^v//; s/-/./g')"
 
 SHORT_COMMIT="$(git rev-parse --short HEAD)"
 
@@ -94,7 +94,7 @@ echo "  wheel ver:  +${WHEEL_VERSION_SUFFIX} (local version suffix)"
 echo "  dockerfile: ${DOCKERFILE}"
 echo "  build args: CUDA=${CUDA_VERSION} UBUNTU=${UBUNTU_VERSION} PYTHON=${PYTHON_VERSION} EP=${BUILD_WITH_EP} TENT=${USE_TENT}"
 echo "  output:     ${OUTPUT_DIR}/"
-[ "${SKIP_UPLOAD}" = "1" ] && echo "  upload:     SKIPPED" || echo "  oss prefix: ${OSS_PREFIX}/${PY_SHORT}-${CU_SHORT}-<MMDDHHMM>/"
+[ "${SKIP_UPLOAD}" = "1" ] && echo "  upload:     SKIPPED" || echo "  oss prefix: ${OSS_PREFIX}/<MMDDHHMM>/"
 echo
 
 # ---- 1. Build the wheel-export stage and stream the wheel to OUTPUT_DIR ------
@@ -129,8 +129,9 @@ docker build \
     -f "${DOCKERFILE}" \
     .
 
-# Match the mooncake_transfer_engine-*.whl files produced by the build.
-WHEEL="$(ls "${OUTPUT_DIR}"/mooncake_transfer_engine-*.whl 2>/dev/null | head -1)"
+# Match both mooncake_transfer_engine-*.whl and the cuda13-variant name
+# (mooncake_transfer_engine_cuda13-*.whl) produced by the CU13_BUILD pass.
+WHEEL="$(ls "${OUTPUT_DIR}"/mooncake_transfer_engine*.whl 2>/dev/null | head -1)"
 if [ -z "${WHEEL}" ]; then
     echo "ERROR: no wheel found in ${OUTPUT_DIR}/ after extraction." >&2
     exit 1
@@ -157,7 +158,7 @@ if [ ! -x "${OSSUTIL}" ]; then
     exit 1
 fi
 
-OSS_DATE_DIR="${PY_SHORT}-${CU_SHORT}-$(date '+%m%d%H%M')"
+OSS_DATE_DIR="$(date '+%m%d%H%M')"
 OSS_TARGET="${OSS_PREFIX}/${OSS_DATE_DIR}/"
 
 echo

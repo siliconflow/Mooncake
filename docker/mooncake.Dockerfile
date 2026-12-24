@@ -290,8 +290,11 @@ RUN --network=none --mount=type=bind,from=torch-wheels,source=${TORCH_WHEEL_DIR}
     bash build.sh ../../build/mooncake-transfer-engine/nvlink-allocator/ && \
     cd "$MOONCAKE_WORK_DIR" && \
     if [ "${CLEAN_BUILD_ARTIFACTS}" = "1" ]; then go clean -cache; fi && \
+    CUDA_MAJOR=$(echo "${CUDA_VERSION}" | cut -d. -f1) && \
+    if [ "${CUDA_MAJOR}" -ge 13 ] 2>/dev/null; then CU13_BUILD_ARG=1; else CU13_BUILD_ARG=0; fi && \
     FREE_BUILD_DIR="${CLEAN_BUILD_ARTIFACTS}" \
     OUTPUT_DIR=dist \
+    CU13_BUILD=${CU13_BUILD_ARG} \
     MOONCAKE_WHEEL_VERSION_SUFFIX="${MOONCAKE_WHEEL_VERSION_SUFFIX}" \
     ./scripts/build_wheel.sh && \
     if [ "${CLEAN_BUILD_ARTIFACTS}" = "1" ]; then rm -rf mooncake-wheel/build; fi && \
