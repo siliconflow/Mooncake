@@ -306,6 +306,8 @@ class Replica {
 
     [[nodiscard]] Descriptor get_descriptor() const;
 
+    [[nodiscard]] std::optional<Descriptor> try_get_descriptor() const;
+
     [[nodiscard]] ReplicaID id() const { return id_; }
 
     [[nodiscard]] ReplicaStatus status() const { return status_; }
@@ -614,6 +616,53 @@ inline Replica::Descriptor Replica::get_descriptor() const {
             nof_desc.buffer_descriptor.transport_endpoint_ = "";
             LOG(ERROR) << "Trying to get invalid nof replica descriptor";
         }
+        desc.descriptor_variant = std::move(nof_desc);
+    } else if (is_disk_replica()) {
+        const auto& disk_data = std::get<DiskReplicaData>(data_);
+        DiskDescriptor disk_desc;
+        disk_desc.file_path = disk_data.file_path;
+        disk_desc.object_size = disk_data.object_size;
+        desc.descriptor_variant = std::move(disk_desc);
+    } else if (is_local_disk_replica()) {
+        const auto& disk_data = std::get<LocalDiskReplicaData>(data_);
+        LocalDiskDescriptor local_disk_desc;
+        local_disk_desc.client_id = disk_data.client_id;
+        local_disk_desc.object_size = disk_data.object_size;
+        local_disk_desc.transport_endpoint = disk_data.transport_endpoint;
+        desc.descriptor_variant = std::move(local_disk_desc);
+    }
+
+    return desc;
+}
+
+inline std::optional<Replica::Descriptor> Replica::try_get_descriptor() const {
+    Replica::Descriptor desc;
+    desc.id = id_;
+    desc.status = status_;
+
+    if (is_memory_replica()) {
+        const auto& mem_data = std::get<MemoryReplicaData>(data_);
+        if (!mem_data.buffer) {
+            return std::nullopt;
+        }
+        auto buf_desc = mem_data.buffer->try_get_descriptor();
+        if (!buf_desc) {
+            return std::nullopt;
+        }
+        MemoryDescriptor mem_desc;
+        mem_desc.buffer_descriptor = std::move(*buf_desc);
+        desc.descriptor_variant = std::move(mem_desc);
+    } else if (is_nof_replica()) {
+        const auto& nof_data = std::get<NoFReplicaData>(data_);
+        if (!nof_data.buffer) {
+            return std::nullopt;
+        }
+        auto buf_desc = nof_data.buffer->try_get_descriptor();
+        if (!buf_desc) {
+            return std::nullopt;
+        }
+        NoFDescriptor nof_desc;
+        nof_desc.buffer_descriptor = std::move(*buf_desc);
         desc.descriptor_variant = std::move(nof_desc);
     } else if (is_disk_replica()) {
         const auto& disk_data = std::get<DiskReplicaData>(data_);

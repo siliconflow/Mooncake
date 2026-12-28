@@ -2484,7 +2484,9 @@ auto MasterService::GetReplicaListByRegex(const std::string& regex_pattern,
                 metadata.VisitReplicas(
                     &Replica::fn_is_completed,
                     [&replica_list](const Replica& replica) {
-                        replica_list.emplace_back(replica.get_descriptor());
+                        if (auto desc = replica.try_get_descriptor()) {
+                            replica_list.emplace_back(std::move(*desc));
+                        }
                     });
 
                 if (replica_list.empty()) {
@@ -2525,10 +2527,16 @@ auto MasterService::GetReplicaList(const std::string& key,
         std::vector<Replica::Descriptor> replica_list;
         metadata.VisitReplicas(
             &Replica::fn_is_completed, [&replica_list](const Replica& replica) {
-                replica_list.emplace_back(replica.get_descriptor());
+                if (auto desc = replica.try_get_descriptor()) {
+                    replica_list.emplace_back(std::move(*desc));
+                }
             });
 
         if (replica_list.empty()) {
+            if (!metadata.IsValid()) {
+                VLOG(1) << "key=" << key << ", info=object_not_found";
+                return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+            }
             LOG(WARNING) << "key=" << key << ", error=replica_not_ready";
             return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
         }
@@ -2561,7 +2569,10 @@ auto MasterService::GetReplicaList(const std::string& key,
         // release the accessor below to avoid lock-upgrade complexity.
         if (promotion_on_hit_) {
             const bool any_memory =
-                metadata.HasReplica(&Replica::fn_is_memory_replica);
+                metadata.HasReplica([](const Replica& replica) {
+                    return replica.is_memory_replica() &&
+                           !replica.has_invalid_mem_handle();
+                });
             const bool any_local_disk =
                 metadata.HasReplica(&Replica::fn_is_local_disk_replica);
             promotion_eligible = !any_memory && any_local_disk;
@@ -2650,10 +2661,18 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
                 metadata.VisitReplicas(
                     &Replica::fn_is_completed,
                     [&replica_list](const Replica& replica) {
-                        replica_list.emplace_back(replica.get_descriptor());
+                        if (auto desc = replica.try_get_descriptor()) {
+                            replica_list.emplace_back(std::move(*desc));
+                        }
                     });
 
                 if (replica_list.empty()) {
+                    if (!metadata.IsValid()) {
+                        VLOG(1) << "key=" << key << ", info=object_not_found";
+                        results[original_idx] =
+                            tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+                        continue;
+                    }
                     LOG(WARNING)
                         << "key=" << key << ", error=replica_not_ready";
                     results[original_idx] =
@@ -2676,7 +2695,10 @@ MasterService::BatchGetReplicaList(const std::vector<std::string>& keys,
 
                 if (promotion_on_hit_) {
                     const bool any_memory =
-                        metadata.HasReplica(&Replica::fn_is_memory_replica);
+                        metadata.HasReplica([](const Replica& replica) {
+                            return replica.is_memory_replica() &&
+                                   !replica.has_invalid_mem_handle();
+                        });
                     const bool any_local_disk =
                         metadata.HasReplica(&Replica::fn_is_local_disk_replica);
                     if (!any_memory && any_local_disk) {

@@ -35,7 +35,8 @@ AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor() const {
     if (alloc) {
         endpoint = alloc->getTransportEndpoint();
     } else {
-        LOG(ERROR) << "allocator=expired_or_null in get_descriptor";
+        LOG_EVERY_N(ERROR, 10000)
+            << "allocator=expired_or_null in get_descriptor";
     }
 
     if (this->protocol == "cxl") {
@@ -44,6 +45,22 @@ AllocatedBuffer::Descriptor AllocatedBuffer::get_descriptor() const {
 
     return {static_cast<uint64_t>(size()),
             reinterpret_cast<uintptr_t>(buffer_ptr_), this->protocol, endpoint};
+}
+
+std::optional<AllocatedBuffer::Descriptor> AllocatedBuffer::try_get_descriptor()
+    const {
+    auto alloc = allocator_.lock();
+    if (!alloc) {
+        return std::nullopt;
+    }
+
+    std::string endpoint = this->protocol == "cxl"
+                               ? this->segment_name_
+                               : alloc->getTransportEndpoint();
+
+    return Descriptor{static_cast<uint64_t>(size()),
+                      reinterpret_cast<uintptr_t>(buffer_ptr_), this->protocol,
+                      std::move(endpoint)};
 }
 
 void AllocatedBuffer::change_to_cxl(std::string client_segment_name) {

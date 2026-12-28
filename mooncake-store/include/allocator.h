@@ -4,6 +4,7 @@
 #include <atomic>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "cachelib_memory_allocator/MemoryAllocator.h"
@@ -66,6 +67,10 @@ class AllocatedBuffer {
 
     // Serialize the buffer into a descriptor for transfer
     [[nodiscard]] Descriptor get_descriptor() const;
+
+    // Atomically lock the allocator and build a descriptor only if the segment
+    // is still mounted; returns std::nullopt if the allocator has expired.
+    [[nodiscard]] std::optional<Descriptor> try_get_descriptor() const;
 
     [[nodiscard]] std::string getSegmentName() const noexcept;
 

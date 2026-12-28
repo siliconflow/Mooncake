@@ -54,6 +54,7 @@ struct MetadataStoragePlugin;
 namespace test {
 class MasterServiceSnapshotTestBase;
 class SnapshotChildProcessTest;
+class MasterServiceExpiredReplicaReadTest;
 // Friended so the promotion-on-hit tests can drive a serialize/reset/
 // deserialize cycle directly via the otherwise-private
 // MetadataSerializer, and inspect private clamp fields. This avoids
@@ -81,6 +82,7 @@ class MasterService {
     // Test friend class for snapshot/restore testing
     friend class test::MasterServiceSnapshotTestBase;
     friend class test::SnapshotChildProcessTest;
+    friend class test::MasterServiceExpiredReplicaReadTest;
     friend class test::PromotionOnHitTest;
     friend class test::MasterServiceTenantQuotaTest;
 
